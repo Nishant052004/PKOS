@@ -1,215 +1,236 @@
-# mypy: allow-untyped-defs
-"""Utilities for assertion debugging."""
-
+# mypy: allow-untyped-defs, allow-incomplete-defs, allow-untyped-calls
+# mypy: no-warn-return-any, allow-any-generics
 from __future__ import annotations
 
-from collections.abc import Callable
-from collections.abc import Iterator
-from collections.abc import Sequence
-from typing import Literal
-from unicodedata import normalize
+from collections.abc import Collection
+from typing import Any
+from typing import TYPE_CHECKING
 
-from _pytest import outcomes
-import _pytest._code
-from _pytest._io.saferepr import saferepr
-from _pytest._io.saferepr import saferepr_unlimited
-from _pytest.assertion._compare_any import _compare_eq_any
-from _pytest.assertion._compare_set import SET_COMPARISON_FUNCTIONS
-from _pytest.assertion._guards import isset
-from _pytest.assertion._guards import istext
-from _pytest.assertion._typing import _AssertionTextDiffStyle
-from _pytest.assertion._typing import _HighlightFunc
-from _pytest.assertion.compare_text import _notin_text
-from _pytest.assertion.highlight import dummy_highlighter as dummy_highlighter
-from _pytest.config import Config
-from _pytest.config import UsageError
+from sqlalchemy.sql.elements import conv
 
+if TYPE_CHECKING:
+    from sqlalchemy import Table
+    from sqlalchemy.engine import Inspector
+    from sqlalchemy.engine.interfaces import ReflectedCheckConstraint
+    from sqlalchemy.engine.interfaces import ReflectedForeignKeyConstraint
+    from sqlalchemy.engine.interfaces import ReflectedIndex
+    from sqlalchemy.engine.interfaces import ReflectedUniqueConstraint
+    from sqlalchemy.engine.reflection import _ReflectionInfo
 
-# The _reprcompare attribute on the util module is used by the new assertion
-# interpretation code and assertion rewriter to detect this plugin was
-# loaded and in turn call the hooks defined here as part of the
-# DebugInterpreter.
-_reprcompare: Callable[[str, object, object], str | None] | None = None
-
-# Works similarly as _reprcompare attribute. Is populated with the hook call
-# when pytest_runtest_setup is called.
-_assertion_pass: Callable[[int, str, str], None] | None = None
-
-# Config object which is assigned during pytest_runtest_protocol.
-_config: Config | None = None
-
-ASSERTION_TEXT_DIFF_STYLE_INI = "assertion_text_diff_style"
-ASSERTION_TEXT_DIFF_STYLE_NDIFF: Literal["ndiff"] = "ndiff"
-ASSERTION_TEXT_DIFF_STYLE_BLOCK: Literal["block"] = "block"
-ASSERTION_TEXT_DIFF_STYLE_CHOICES = (
-    ASSERTION_TEXT_DIFF_STYLE_NDIFF,
-    ASSERTION_TEXT_DIFF_STYLE_BLOCK,
+_INSP_KEYS = (
+    "columns",
+    "pk_constraint",
+    "foreign_keys",
+    "indexes",
+    "unique_constraints",
+    "table_comment",
+    "check_constraints",
+    "table_options",
+)
+_CONSTRAINT_INSP_KEYS = (
+    "pk_constraint",
+    "foreign_keys",
+    "indexes",
+    "unique_constraints",
+    "check_constraints",
 )
 
 
-def get_assertion_text_diff_style(config: Config) -> _AssertionTextDiffStyle:
-    style = str(config.getini(ASSERTION_TEXT_DIFF_STYLE_INI))
-    match style:
-        case "ndiff" | "block":
-            return style
-        case _:
-            choices = ", ".join(
-                repr(choice) for choice in ASSERTION_TEXT_DIFF_STYLE_CHOICES
-            )
-            raise UsageError(
-                f"{ASSERTION_TEXT_DIFF_STYLE_INI} must be one of {choices}; got {style!r}"
-            )
+class _InspectorConv:
+    __slots__ = ("inspector",)
 
+    def __init__(self, inspector: Inspector):
+        self.inspector = inspector
 
-def validate_assertion_text_diff_style(config: Config) -> None:
-    get_assertion_text_diff_style(config)
+    def _pre_cache(
+        self,
+        schema: str | None,
+        tablenames: list[str],
+        all_available_tablenames: Collection[str],
+        info_key: str,
+        inspector_method: Any,
+    ) -> None:
 
+        if info_key in self.inspector.info_cache:
+            return
 
-def format_explanation(explanation: str) -> str:
-    r"""Format an explanation.
-
-    Normally all embedded newlines are escaped, however there are
-    three exceptions: \n{, \n} and \n~.  The first two are intended
-    cover nested explanations, see function and attribute explanations
-    for examples (.visit_Call(), visit_Attribute()).  The last one is
-    for when one explanation needs to span multiple lines, e.g. when
-    displaying diffs.
-    """
-    lines = _split_explanation(explanation)
-    result = _format_lines(lines)
-    return "\n".join(result)
-
-
-def _split_explanation(explanation: str) -> list[str]:
-    r"""Return a list of individual lines in the explanation.
-
-    This will return a list of lines split on '\n{', '\n}' and '\n~'.
-    Any other newlines will be escaped and appear in the line as the
-    literal '\n' characters.
-    """
-    raw_lines = (explanation or "").split("\n")
-    lines = [raw_lines[0]]
-    for values in raw_lines[1:]:
-        if values and values[0] in ["{", "}", "~", ">"]:
-            lines.append(values)
+        # heuristic vendored from SQLAlchemy 2.0
+        # if more than 50% of the tables in the db are in filter_names load all
+        # the tables, since it's most likely faster to avoid a filter on that
+        # many tables. also if a dialect doesnt have a "multi" method then
+        # return the filter names
+        if tablenames and all_available_tablenames and len(tablenames) > 100:
+            fraction = len(tablenames) / len(all_available_tablenames)
         else:
-            lines[-1] += "\\n" + values
-    return lines
+            fraction = None
 
+        if (
+            fraction is None
+            or fraction <= 0.5
+            or not self.inspector.dialect._overrides_default(
+                inspector_method.__name__
+            )
+        ):
+            optimized_filter_names = tablenames
+        else:
+            optimized_filter_names = None
 
-def _format_lines(lines: Sequence[str]) -> list[str]:
-    """Format the individual lines.
+        try:
+            elements = inspector_method(
+                schema=schema, filter_names=optimized_filter_names
+            )
+        except NotImplementedError:
+            self.inspector.info_cache[info_key] = NotImplementedError
+        else:
+            self.inspector.info_cache[info_key] = elements
 
-    This will replace the '{', '}' and '~' characters of our mini formatting
-    language with the proper 'where ...', 'and ...' and ' + ...' text, taking
-    care of indentation along the way.
+    def _return_from_cache(
+        self,
+        tname: str,
+        schema: str | None,
+        info_key: str,
+        inspector_method: Any,
+        apply_constraint_conv: bool = False,
+        optional=True,
+    ) -> Any:
+        not_in_cache = object()
 
-    Return a list of formatted lines.
-    """
-    result = list(lines[:1])
-    stack = [0]
-    stackcnt = [0]
-    for line in lines[1:]:
-        if line.startswith("{"):
-            if stackcnt[-1]:
-                s = "and   "
+        if info_key in self.inspector.info_cache:
+            cache = self.inspector.info_cache[info_key]
+            if cache is NotImplementedError:
+                if optional:
+                    return {}
+                else:
+                    # maintain NotImplementedError as alembic compare
+                    # uses these to determine classes of construct that it
+                    # should not compare to DB elements
+                    raise NotImplementedError()
+
+            individual = cache.get((schema, tname), not_in_cache)
+
+            if individual is not not_in_cache:
+                if apply_constraint_conv and individual is not None:
+                    return self._apply_reflectinfo_conv(individual)
+                else:
+                    return individual
+
+        try:
+            data = inspector_method(tname, schema=schema)
+        except NotImplementedError:
+            if optional:
+                return {}
             else:
-                s = "where "
-            stack.append(len(result))
-            stackcnt[-1] += 1
-            stackcnt.append(0)
-            result.append(" +" + "  " * (len(stack) - 1) + s + line[1:])
-        elif line.startswith("}"):
-            stack.pop()
-            stackcnt.pop()
-            result[stack[-1]] += line[1:]
+                raise
+
+        if apply_constraint_conv:
+            return self._apply_reflectinfo_conv(data)
         else:
-            assert line[0] in ["~", ">"]
-            stack[-1] += 1
-            indent = len(stack) if line.startswith("~") else len(stack) - 1
-            result.append("  " * indent + line[1:])
-    assert len(stack) == 1
-    return result
+            return data
 
-
-def assertrepr_compare(
-    op: str,
-    left: object,
-    right: object,
-    *,
-    verbose: int,
-    highlighter: _HighlightFunc,
-    assertion_text_diff_style: _AssertionTextDiffStyle,
-) -> Iterator[str]:
-    """Yield specialised explanations for some operators/operands.
-
-    The first line yielded is always the summary (``left op right``);
-    subsequent lines are the detailed explanation. Yields nothing when no
-    specialised explanation applies, which lets consumers map an empty
-    iterator to "no explanation" without materialising anything.
-
-    The iterator is lazy on purpose: a streaming consumer can stop pulling
-    lines as soon as it has enough to show, so an enormous diff doesn't
-    have to be built in full just to be thrown away.
-    """
-    # Strings which normalize equal are often hard to distinguish when printed; use ascii() to make this easier.
-    # See issue #3246.
-    use_ascii = (
-        isinstance(left, str)
-        and isinstance(right, str)
-        and normalize("NFD", left) == normalize("NFD", right)
-    )
-
-    if verbose > 1:
-        left_repr = saferepr_unlimited(left, use_ascii=use_ascii)
-        right_repr = saferepr_unlimited(right, use_ascii=use_ascii)
-    else:
-        # XXX: "15 chars indentation" is wrong
-        #      ("E       AssertionError: assert "); should use term width.
-        maxsize = (
-            80 - 15 - len(op) - 2
-        ) // 2  # 15 chars indentation, 1 space around op
-
-        left_repr = saferepr(left, maxsize=maxsize, use_ascii=use_ascii)
-        right_repr = saferepr(right, maxsize=maxsize, use_ascii=use_ascii)
-
-    summary = f"{left_repr} {op} {right_repr}"
-
-    try:
-        if op == "==":
-            source = _compare_eq_any(
-                left,
-                right,
-                highlighter,
-                verbose,
-                assertion_text_diff_style,
-            )
-        elif op == "not in" and istext(left) and istext(right):
-            source = _notin_text(left, right, verbose)
-        elif op in {"!=", ">=", "<=", ">", "<"} and isset(left) and isset(right):
-            source = SET_COMPARISON_FUNCTIONS[op](left, right, highlighter, verbose)
-        else:
-            source = iter(())
-
-        # Only yield the summary if there is a detailed explanation.
-        # Make sure there's a separating empty line after the summary.
-        summary_yielded = False
-        for line in source:
-            if not summary_yielded:
-                yield summary
-                if line != "":
-                    yield ""
-                summary_yielded = True
-            yield line
-    except outcomes.Exit:
-        raise
-    except Exception:
-        repr_crash = _pytest._code.ExceptionInfo.from_current()._getreprcrash()
-        if not summary_yielded:
-            yield summary
-            yield ""
-            summary_yielded = True
-        yield (
-            f"(pytest_assertion plugin: representation of details failed: {repr_crash}."
+    def get_unique_constraints(
+        self, tname: str, schema: str | None
+    ) -> list[ReflectedUniqueConstraint]:
+        return self._return_from_cache(
+            tname,
+            schema,
+            "alembic_unique_constraints",
+            self.inspector.get_unique_constraints,
+            apply_constraint_conv=True,
+            optional=False,
         )
-        yield " Probably an object has a faulty __repr__.)"
+
+    def get_indexes(
+        self, tname: str, schema: str | None
+    ) -> list[ReflectedIndex]:
+        return self._return_from_cache(
+            tname,
+            schema,
+            "alembic_indexes",
+            self.inspector.get_indexes,
+            apply_constraint_conv=True,
+            optional=False,
+        )
+
+    def get_foreign_keys(
+        self, tname: str, schema: str | None
+    ) -> list[ReflectedForeignKeyConstraint]:
+        return self._return_from_cache(
+            tname,
+            schema,
+            "alembic_foreign_keys",
+            self.inspector.get_foreign_keys,
+            apply_constraint_conv=True,
+        )
+
+    def get_check_constraints(
+        self, tname: str, schema: str | None
+    ) -> list[ReflectedCheckConstraint]:
+        return self._return_from_cache(
+            tname,
+            schema,
+            "alembic_check_constraints",
+            self.inspector.get_check_constraints,
+            apply_constraint_conv=True,
+            optional=False,
+        )
+
+    def _apply_reflectinfo_conv(self, consts):
+        if not consts:
+            return consts
+        for const in consts if not isinstance(consts, dict) else [consts]:
+            if const["name"] is not None and not isinstance(
+                const["name"], conv
+            ):
+                const["name"] = conv(const["name"])
+        return consts
+
+    def pre_cache_tables(
+        self,
+        schema: str | None,
+        tablenames: list[str],
+        all_available_tablenames: Collection[str],
+    ) -> None:
+        for key in _INSP_KEYS:
+            keyname = f"alembic_{key}"
+            meth = getattr(self.inspector, f"get_multi_{key}")
+
+            self._pre_cache(
+                schema,
+                tablenames,
+                all_available_tablenames,
+                keyname,
+                meth,
+            )
+
+    def _make_reflection_info(
+        self, tname: str, schema: str | None
+    ) -> _ReflectionInfo:
+        from sqlalchemy.engine.reflection import _ReflectionInfo
+
+        table_key = (schema, tname)
+
+        return _ReflectionInfo(
+            unreflectable={},
+            **{
+                key: {
+                    table_key: self._return_from_cache(
+                        tname,
+                        schema,
+                        f"alembic_{key}",
+                        getattr(self.inspector, f"get_{key}"),
+                        apply_constraint_conv=(key in _CONSTRAINT_INSP_KEYS),
+                    )
+                }
+                for key in _INSP_KEYS
+            },
+        )
+
+    def reflect_table(self, table: Table) -> None:
+        ri = self._make_reflection_info(table.name, table.schema)
+
+        self.inspector.reflect_table(
+            table,
+            include_columns=None,
+            resolve_fks=False,
+            _reflect_info=ri,
+        )
