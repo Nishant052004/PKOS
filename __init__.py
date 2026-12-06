@@ -1,6 +1,8 @@
-from . import mssql
-from . import mysql
-from . import oracle
-from . import postgresql
-from . import sqlite
-from .impl import DefaultImpl as DefaultImpl
+"""Opt-in plugins that ship with Alembic.
+
+Plugins in this namespace are deliberately outside of
+``alembic.autogenerate``, so that they are not matched by the default
+``"alembic.autogenerate.*"`` wildcard and must instead be named explicitly
+within :paramref:`.EnvironmentContext.configure.autogenerate_plugins`.
+
+"""
