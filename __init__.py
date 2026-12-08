@@ -1,8 +1,14 @@
-"""Opt-in plugins that ship with Alembic.
+from . import toimpl
+from .base import AbstractOperations
+from .base import BatchOperations
+from .base import Operations
+from .ops import MigrateOperation
+from .ops import MigrationScript
 
-Plugins in this namespace are deliberately outside of
-``alembic.autogenerate``, so that they are not matched by the default
-``"alembic.autogenerate.*"`` wildcard and must instead be named explicitly
-within :paramref:`.EnvironmentContext.configure.autogenerate_plugins`.
-
-"""
+__all__ = [
+    "AbstractOperations",
+    "Operations",
+    "BatchOperations",
+    "MigrateOperation",
+    "MigrationScript",
+]
