@@ -1,1987 +1,1057 @@
-# mypy: allow-untyped-calls
-
 from __future__ import annotations
 
-from collections.abc import Awaitable
 from collections.abc import Iterator
-from collections.abc import Mapping
-from collections.abc import Sequence  # noqa
+from collections.abc import Sequence
 from contextlib import contextmanager
+import datetime
+import os
+from pathlib import Path
 import re
-import textwrap
+import shutil
+import sys
+from types import ModuleType
 from typing import Any
-from typing import Callable
-from typing import List  # noqa
-from typing import NoReturn
-from typing import overload
-from typing import Type  # noqa
+from typing import cast
+from typing import Optional
 from typing import TYPE_CHECKING
-from typing import TypeVar
 
-from sqlalchemy.sql.elements import conv
-
-from . import batch
-from . import schemaobj
+from . import revision
+from . import write_hooks
 from .. import util
-from ..ddl.base import _ServerDefaultArgument
-from ..util import sqla_compat
-from ..util.compat import formatannotation_fwdref
-from ..util.compat import inspect_formatargspec
-from ..util.compat import inspect_getfullargspec
-from ..util.sqla_compat import _literal_bindparam
+from ..runtime import migration
+from ..util import compat
+from ..util import not_none
+from ..util.pyfiles import _preserving_path_as_str
 
 if TYPE_CHECKING:
-    from typing import Literal
+    from .revision import _GetRevArg
+    from .revision import _RevIdType
+    from .revision import Revision
+    from ..config import Config
+    from ..config import MessagingOptions
+    from ..config import PostWriteHookConfig
+    from ..runtime.migration import RevisionStep
+    from ..runtime.migration import StampStep
 
-    from sqlalchemy import Table
-    from sqlalchemy.engine import Connection
-    from sqlalchemy.sql import Executable
-    from sqlalchemy.sql.expression import ColumnElement
-    from sqlalchemy.sql.expression import TableClause
-    from sqlalchemy.sql.expression import TextClause
-    from sqlalchemy.sql.schema import Column
-    from sqlalchemy.sql.schema import SchemaItem
-    from sqlalchemy.types import TypeEngine
+try:
+    from zoneinfo import ZoneInfo
+    from zoneinfo import ZoneInfoNotFoundError
+except ImportError:
+    ZoneInfo = None  # type: ignore[assignment, misc]
 
-    from .batch import BatchOperationsImpl
-    from .ops import AddColumnOp
-    from .ops import AddConstraintOp
-    from .ops import AlterColumnOp
-    from .ops import AlterTableOp
-    from .ops import BulkInsertOp
-    from .ops import CreateIndexOp
-    from .ops import CreateTableCommentOp
-    from .ops import CreateTableOp
-    from .ops import DropColumnOp
-    from .ops import DropConstraintOp
-    from .ops import DropIndexOp
-    from .ops import DropTableCommentOp
-    from .ops import DropTableOp
-    from .ops import ExecuteSQLOp
-    from .ops import MigrateOperation
-    from ..ddl import DefaultImpl
-    from ..runtime.migration import MigrationContext
-__all__ = ("Operations", "BatchOperations")
-_T = TypeVar("_T")
-
-_C = TypeVar("_C", bound=Callable[..., Any])
+_sourceless_rev_file = re.compile(r"(?!\.\#|__init__)(.*\.py)(c|o)?$")
+_only_source_rev_file = re.compile(r"(?!\.\#|__init__)(.*\.py)$")
+_legacy_rev = re.compile(r"([a-f0-9]+)\.py$")
+_slug_re = re.compile(r"\w+")
+_default_file_template = "%(rev)s_%(slug)s"
 
 
-class AbstractOperations(util.ModuleClsProxy):
-    """Base class for Operations and BatchOperations.
+class ScriptDirectory:
+    """Provides operations upon an Alembic script directory.
 
-    .. versionadded:: 1.11.0
+    This object is useful to get information as to current revisions,
+    most notably being able to get at the "head" revision, for schemes
+    that want to test if the current revision in the database is the most
+    recent::
+
+        from alembic.script import ScriptDirectory
+        from alembic.config import Config
+        config = Config()
+        config.set_main_option("script_location", "myapp:migrations")
+        script = ScriptDirectory.from_config(config)
+
+        head_revision = script.get_current_head()
+
+
 
     """
-
-    impl: DefaultImpl | BatchOperationsImpl
-    _to_impl = util.Dispatcher()
 
     def __init__(
         self,
-        migration_context: MigrationContext,
-        impl: BatchOperationsImpl | None = None,
-    ) -> None:
-        """Construct a new :class:`.Operations`
-
-        :param migration_context: a :class:`.MigrationContext`
-         instance.
-
-        """
-        self.migration_context = migration_context
-        if impl is None:
-            self.impl = migration_context.impl
-        else:
-            self.impl = impl
-
-        self.schema_obj = schemaobj.SchemaObjects(migration_context)
-
-    @classmethod
-    def register_operation(
-        cls, name: str, sourcename: str | None = None
-    ) -> Callable[[type[_T]], type[_T]]:
-        """Register a new operation for this class.
-
-        This method is normally used to add new operations
-        to the :class:`.Operations` class, and possibly the
-        :class:`.BatchOperations` class as well.   All Alembic migration
-        operations are implemented via this system, however the system
-        is also available as a public API to facilitate adding custom
-        operations.
-
-        .. seealso::
-
-            :ref:`operation_plugins`
-
-
-        """
-
-        def register(op_cls: type[_T]) -> type[_T]:
-            if sourcename is None:
-                fn = getattr(op_cls, name)
-                source_name = fn.__name__
-            else:
-                fn = getattr(op_cls, sourcename)
-                source_name = fn.__name__
-
-            spec = inspect_getfullargspec(fn)
-
-            name_args = spec[0]
-            assert name_args[0:2] == ["cls", "operations"]
-
-            name_args[0:2] = ["self"]
-
-            args = inspect_formatargspec(
-                *spec, formatannotation=formatannotation_fwdref
-            )
-            num_defaults = len(spec[3]) if spec[3] else 0
-
-            defaulted_vals: tuple[Any, ...]
-
-            if num_defaults:
-                defaulted_vals = tuple(name_args[0 - num_defaults :])
-            else:
-                defaulted_vals = ()
-
-            defaulted_vals += tuple(spec[4])
-            # here, we are using formatargspec in a different way in order
-            # to get a string that will re-apply incoming arguments to a new
-            # function call
-
-            apply_kw = inspect_formatargspec(
-                name_args + spec[4],
-                spec[1],
-                spec[2],
-                defaulted_vals,
-                formatvalue=lambda x: "=" + x,
-                formatannotation=formatannotation_fwdref,
-            )
-
-            args = re.sub(
-                r'[_]?ForwardRef\(([\'"].+?[\'"])\)',
-                lambda m: m.group(1),
-                args,
-            )
-
-            func_text = textwrap.dedent(
-                """\
-            def %(name)s%(args)s:
-                %(doc)r
-                return op_cls.%(source_name)s%(apply_kw)s
-            """
-                % {
-                    "name": name,
-                    "source_name": source_name,
-                    "args": args,
-                    "apply_kw": apply_kw,
-                    "doc": fn.__doc__,
-                }
-            )
-
-            globals_ = dict(globals())
-            globals_.update({"op_cls": op_cls})
-            lcl: dict[str, Any] = {}
-
-            exec(func_text, globals_, lcl)
-            setattr(cls, name, lcl[name])
-            fn.__func__.__doc__ = (
-                "This method is proxied on "
-                "the :class:`.%s` class, via the :meth:`.%s.%s` method."
-                % (cls.__name__, cls.__name__, name)
-            )
-            if hasattr(fn, "_legacy_translations"):
-                lcl[name]._legacy_translations = fn._legacy_translations
-            return op_cls
-
-        return register
-
-    @classmethod
-    def implementation_for(
-        cls, op_cls: Any, replace: bool = False
-    ) -> Callable[[_C], _C]:
-        """Register an implementation for a given :class:`.MigrateOperation`.
-
-        :param replace: when True, allows replacement of an already
-         registered implementation for the given operation class. This
-         enables customization of built-in operations such as
-         :class:`.CreateTableOp` by providing an alternate implementation
-         that can augment, modify, or conditionally invoke the default
-         behavior.
-
-         .. versionadded:: 1.17.2
-
-        This is part of the operation extensibility API.
-
-        .. seealso::
-
-            :ref:`operation_plugins`
-
-            :ref:`operations_extending_builtin`
-
-        """
-
-        def decorate(fn: _C) -> _C:
-            cls._to_impl.dispatch_for(op_cls, replace=replace)(fn)
-            return fn
-
-        return decorate
-
-    @classmethod
-    @contextmanager
-    def context(
-        cls, migration_context: MigrationContext
-    ) -> Iterator[Operations]:
-        op = Operations(migration_context)
-        op._install_proxy()
-        yield op
-        op._remove_proxy()
-
-    @contextmanager
-    def batch_alter_table(
-        self,
-        table_name: str,
-        schema: str | None = None,
-        recreate: Literal["auto", "always", "never"] = "auto",
-        partial_reordering: list[tuple[str, ...]] | None = None,
-        copy_from: Table | None = None,
-        table_args: tuple[Any, ...] = (),
-        table_kwargs: Mapping[str, Any] = util.immutabledict(),
-        reflect_args: tuple[Any, ...] = (),
-        reflect_kwargs: Mapping[str, Any] = util.immutabledict(),
-        naming_convention: dict[str, str] | None = None,
-    ) -> Iterator[BatchOperations]:
-        """Invoke a series of per-table migrations in batch.
-
-        Batch mode allows a series of operations specific to a table
-        to be syntactically grouped together, and allows for alternate
-        modes of table migration, in particular the "recreate" style of
-        migration required by SQLite.
-
-        "recreate" style is as follows:
-
-        1. A new table is created with the new specification, based on the
-           migration directives within the batch, using a temporary name.
-
-        2. the data copied from the existing table to the new table.
-
-        3. the existing table is dropped.
-
-        4. the new table is renamed to the existing table name.
-
-        The directive by default will only use "recreate" style on the
-        SQLite backend, and only if directives are present which require
-        this form, e.g. anything other than ``add_column()``.   The batch
-        operation on other backends will proceed using standard ALTER TABLE
-        operations.
-
-        The method is used as a context manager, which returns an instance
-        of :class:`.BatchOperations`; this object is the same as
-        :class:`.Operations` except that table names and schema names
-        are omitted.  E.g.::
-
-            with op.batch_alter_table("some_table") as batch_op:
-                batch_op.add_column(Column("foo", Integer))
-                batch_op.drop_column("bar")
-
-        The operations within the context manager are invoked at once
-        when the context is ended.   When run against SQLite, if the
-        migrations include operations not supported by SQLite's ALTER TABLE,
-        the entire table will be copied to a new one with the new
-        specification, moving all data across as well.
-
-        The copy operation by default uses reflection to retrieve the current
-        structure of the table, and therefore :meth:`.batch_alter_table`
-        in this mode requires that the migration is run in "online" mode.
-        The ``copy_from`` parameter may be passed which refers to an existing
-        :class:`.Table` object, which will bypass this reflection step.
-
-        .. note::  The table copy operation will currently not copy
-           CHECK constraints, and may not copy UNIQUE constraints that are
-           unnamed, as is possible on SQLite.   See the section
-           :ref:`sqlite_batch_constraints` for workarounds.
-
-        :param table_name: name of table
-        :param schema: optional schema name.
-        :param recreate: under what circumstances the table should be
-         recreated. At its default of ``"auto"``, the SQLite dialect will
-         recreate the table if any operations other than ``add_column()``,
-         ``create_index()``, or ``drop_index()`` are
-         present. Other options include ``"always"`` and ``"never"``.
-        :param copy_from: optional :class:`~sqlalchemy.schema.Table` object
-         that will act as the structure of the table being copied.  If omitted,
-         table reflection is used to retrieve the structure of the table.
-
-         .. seealso::
-
-            :ref:`batch_offline_mode`
-
-            :paramref:`~.Operations.batch_alter_table.reflect_args`
-
-            :paramref:`~.Operations.batch_alter_table.reflect_kwargs`
-
-        :param reflect_args: a sequence of additional positional arguments that
-         will be applied to the table structure being reflected / copied;
-         this may be used to pass column and constraint overrides to the
-         table that will be reflected, in lieu of passing the whole
-         :class:`~sqlalchemy.schema.Table` using
-         :paramref:`~.Operations.batch_alter_table.copy_from`.
-        :param reflect_kwargs: a dictionary of additional keyword arguments
-         that will be applied to the table structure being copied; this may be
-         used to pass additional table and reflection options to the table that
-         will be reflected, in lieu of passing the whole
-         :class:`~sqlalchemy.schema.Table` using
-         :paramref:`~.Operations.batch_alter_table.copy_from`.
-        :param table_args: a sequence of additional positional arguments that
-         will be applied to the new :class:`~sqlalchemy.schema.Table` when
-         created, in addition to those copied from the source table.
-         This may be used to provide additional constraints such as CHECK
-         constraints that may not be reflected.
-        :param table_kwargs: a dictionary of additional keyword arguments
-         that will be applied to the new :class:`~sqlalchemy.schema.Table`
-         when created, in addition to those copied from the source table.
-         This may be used to provide for additional table options that may
-         not be reflected.
-        :param naming_convention: a naming convention dictionary of the form
-         described at :ref:`autogen_naming_conventions` which will be applied
-         to the :class:`~sqlalchemy.schema.MetaData` during the reflection
-         process.  This is typically required if one wants to drop SQLite
-         constraints, as these constraints will not have names when
-         reflected on this backend.  Requires SQLAlchemy **0.9.4** or greater.
-
-         .. seealso::
-
-            :ref:`dropping_sqlite_foreign_keys`
-
-        :param partial_reordering: a list of tuples, each suggesting a desired
-         ordering of two or more columns in the newly created table.  Requires
-         that :paramref:`.batch_alter_table.recreate` is set to ``"always"``.
-         Examples, given a table with columns "a", "b", "c", and "d":
-
-         Specify the order of all columns::
-
-            with op.batch_alter_table(
-                "some_table",
-                recreate="always",
-                partial_reordering=[("c", "d", "a", "b")],
-            ) as batch_op:
-                pass
-
-         Ensure "d" appears before "c", and "b", appears before "a"::
-
-            with op.batch_alter_table(
-                "some_table",
-                recreate="always",
-                partial_reordering=[("d", "c"), ("b", "a")],
-            ) as batch_op:
-                pass
-
-         The ordering of columns not included in the partial_reordering
-         set is undefined.   Therefore it is best to specify the complete
-         ordering of all columns for best results.
-
-        .. note:: batch mode requires SQLAlchemy 0.8 or above.
-
-        .. seealso::
-
-            :ref:`batch_migrations`
-
-        """
-        impl = batch.BatchOperationsImpl(
-            self,
-            table_name,
-            schema,
-            recreate,
-            copy_from,
-            table_args,
-            table_kwargs,
-            reflect_args,
-            reflect_kwargs,
-            naming_convention,
-            partial_reordering,
-        )
-        batch_op = BatchOperations(self.migration_context, impl=impl)
-        yield batch_op
-        impl.flush()
-
-    def get_context(self) -> MigrationContext:
-        """Return the :class:`.MigrationContext` object that's
-        currently in use.
-
-        """
-
-        return self.migration_context
-
-    @overload
-    def invoke(self, operation: CreateTableOp) -> Table: ...
-
-    @overload
-    def invoke(
-        self,
-        operation: (
-            AddConstraintOp
-            | DropConstraintOp
-            | CreateIndexOp
-            | DropIndexOp
-            | AddColumnOp
-            | AlterColumnOp
-            | AlterTableOp
-            | CreateTableCommentOp
-            | DropTableCommentOp
-            | DropColumnOp
-            | BulkInsertOp
-            | DropTableOp
-            | ExecuteSQLOp
+        dir: str | os.PathLike[str],  # noqa: A002
+        file_template: str = _default_file_template,
+        truncate_slug_length: int | None = 40,
+        version_locations: None | (Sequence[str | os.PathLike[str]]) = None,
+        sourceless: bool = False,
+        output_encoding: str = "utf-8",
+        timezone: str | None = None,
+        hooks: list[PostWriteHookConfig] = [],
+        recursive_version_locations: bool = False,
+        messaging_opts: MessagingOptions = cast(
+            "MessagingOptions", util.EMPTY_DICT
         ),
-    ) -> None: ...
+    ) -> None:
+        self.dir = _preserving_path_as_str(dir)
+        self.version_locations = [
+            _preserving_path_as_str(p) for p in version_locations or ()
+        ]
+        self.file_template = file_template
+        self.truncate_slug_length = truncate_slug_length or 40
+        self.sourceless = sourceless
+        self.output_encoding = output_encoding
+        self.revision_map = revision.RevisionMap(self._load_revisions)
+        self.timezone = timezone
+        self.hooks = hooks
+        self.recursive_version_locations = recursive_version_locations
+        self.messaging_opts = messaging_opts
 
-    @overload
-    def invoke(self, operation: MigrateOperation) -> Any: ...
+        if not os.access(dir, os.F_OK):
+            raise util.CommandError(
+                f"Path doesn't exist: {dir}.  Please use "
+                "the 'init' command to create a new "
+                "scripts folder."
+            )
 
-    def invoke(self, operation: MigrateOperation) -> Any:
-        """Given a :class:`.MigrateOperation`, invoke it in terms of
-        this :class:`.Operations` instance.
+    @property
+    def versions(self) -> str:
+        """return a single version location based on the sole path passed
+        within version_locations.
+
+        If multiple version locations are configured, an error is raised.
+
 
         """
-        fn = self._to_impl.dispatch(
-            operation, self.migration_context.impl.__dialect__
+        return str(self._singular_version_location)
+
+    @util.memoized_property
+    def _singular_version_location(self) -> Path:
+        loc = self._version_locations
+        if len(loc) > 1:
+            raise util.CommandError("Multiple version_locations present")
+        else:
+            return loc[0]
+
+    @util.memoized_property
+    def _version_locations(self) -> Sequence[Path]:
+        if self.version_locations:
+            return [
+                util.coerce_resource_to_filename(location).absolute()
+                for location in self.version_locations
+            ]
+        else:
+            return [Path(self.dir, "versions").absolute()]
+
+    def _load_revisions(self) -> Iterator[Script]:
+        paths = [vers for vers in self._version_locations if vers.exists()]
+
+        dupes = set()
+        for vers in paths:
+            for file_path in Script._list_py_dir(self, vers):
+                real_path = file_path.resolve()
+                if real_path in dupes:
+                    util.warn(
+                        f"File {real_path} loaded twice! ignoring. "
+                        "Please ensure version_locations is unique."
+                    )
+                    continue
+                dupes.add(real_path)
+
+                script = Script._from_path(self, real_path)
+                if script is None:
+                    continue
+                yield script
+
+    @classmethod
+    def from_config(cls, config: Config) -> ScriptDirectory:
+        """Produce a new :class:`.ScriptDirectory` given a :class:`.Config`
+        instance.
+
+        The :class:`.Config` need only have the ``script_location`` key
+        present.
+
+        """
+        script_location = config.get_alembic_option("script_location")
+        if script_location is None:
+            raise util.CommandError(
+                "No 'script_location' key found in configuration."
+            )
+        truncate_slug_length: int | None
+        tsl = config.get_alembic_option("truncate_slug_length")
+        if tsl is not None:
+            truncate_slug_length = int(tsl)
+        else:
+            truncate_slug_length = None
+
+        prepend_sys_path = config.get_prepend_sys_paths_list()
+        if prepend_sys_path:
+            sys.path[:0] = prepend_sys_path
+
+        rvl = config.get_alembic_boolean_option("recursive_version_locations")
+        return ScriptDirectory(
+            util.coerce_resource_to_filename(script_location),
+            file_template=config.get_alembic_option(
+                "file_template", _default_file_template
+            ),
+            truncate_slug_length=truncate_slug_length,
+            sourceless=config.get_alembic_boolean_option("sourceless"),
+            output_encoding=config.get_alembic_option(
+                "output_encoding", "utf-8"
+            ),
+            version_locations=config.get_version_locations_list(),
+            timezone=config.get_alembic_option("timezone"),
+            hooks=config.get_hooks_list(),
+            recursive_version_locations=rvl,
+            messaging_opts=config.messaging_opts,
         )
-        return fn(self, operation)
 
-    def f(self, name: str) -> conv:
-        """Indicate a string name that has already had a naming convention
-        applied to it.
+    @contextmanager
+    def _catch_revision_errors(
+        self,
+        ancestor: str | None = None,
+        multiple_heads: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        resolution: str | None = None,
+    ) -> Iterator[None]:
+        try:
+            yield
+        except revision.RangeNotAncestorError as rna:
+            if start is None:
+                start = cast(Any, rna.lower)
+            if end is None:
+                end = cast(Any, rna.upper)
+            if not ancestor:
+                ancestor = (
+                    "Requested range %(start)s:%(end)s does not refer to "
+                    "ancestor/descendant revisions along the same branch"
+                )
+            ancestor = ancestor % {"start": start, "end": end}
+            raise util.CommandError(ancestor) from rna
+        except revision.MultipleHeads as mh:
+            if not multiple_heads:
+                multiple_heads = (
+                    "Multiple head revisions are present for given "
+                    "argument '%(head_arg)s'; please "
+                    "specify a specific target revision, "
+                    "'<branchname>@%(head_arg)s' to "
+                    "narrow to a specific head, or 'heads' for all heads"
+                )
+            multiple_heads = multiple_heads % {
+                "head_arg": end or mh.argument,
+                "heads": util.format_as_comma(mh.heads),
+            }
+            raise util.CommandError(multiple_heads) from mh
+        except revision.ResolutionError as re:
+            if resolution is None:
+                resolution = "Can't locate revision identified by '%s'" % (
+                    re.argument
+                )
+            raise util.CommandError(resolution) from re
+        except revision.RevisionError as err:
+            raise util.CommandError(err.args[0]) from err
 
-        This feature combines with the SQLAlchemy ``naming_convention`` feature
-        to disambiguate constraint names that have already had naming
-        conventions applied to them, versus those that have not.  This is
-        necessary in the case that the ``"%(constraint_name)s"`` token
-        is used within a naming convention, so that it can be identified
-        that this particular name should remain fixed.
+    def walk_revisions(
+        self, base: str = "base", head: str = "heads"
+    ) -> Iterator[Script]:
+        """Iterate through all revisions.
 
-        If the :meth:`.Operations.f` is used on a constraint, the naming
-        convention will not take effect::
+        :param base: the base revision, or "base" to start from the
+         empty revision.
 
-            op.add_column("t", "x", Boolean(name=op.f("ck_bool_t_x")))
-
-        Above, the CHECK constraint generated will have the name
-        ``ck_bool_t_x`` regardless of whether or not a naming convention is
-        in use.
-
-        Alternatively, if a naming convention is in use, and 'f' is not used,
-        names will be converted along conventions.  If the ``target_metadata``
-        contains the naming convention
-        ``{"ck": "ck_bool_%(table_name)s_%(constraint_name)s"}``, then the
-        output of the following::
-
-            op.add_column("t", "x", Boolean(name="x"))
-
-        will be::
-
-            CONSTRAINT ck_bool_t_x CHECK (x in (1, 0)))
-
-        The function is rendered in the output of autogenerate when
-        a particular constraint name is already converted.
+        :param head: the head revision; defaults to "heads" to indicate
+         all head revisions.  May also be "head" to indicate a single
+         head revision.
 
         """
-        return conv(name)
+        with self._catch_revision_errors(start=base, end=head):
+            for rev in self.revision_map.iterate_revisions(
+                head, base, inclusive=True, assert_relative_length=False
+            ):
+                yield cast(Script, rev)
 
-    def inline_literal(
-        self, value: str | int, type_: TypeEngine[Any] | None = None
-    ) -> _literal_bindparam:
-        r"""Produce an 'inline literal' expression, suitable for
-        using in an INSERT, UPDATE, or DELETE statement.
+    def get_revisions(self, id_: _GetRevArg) -> tuple[Script, ...]:
+        """Return the :class:`.Script` instance with the given rev identifier,
+        symbolic name, or sequence of identifiers.
 
-        When using Alembic in "offline" mode, CRUD operations
-        aren't compatible with SQLAlchemy's default behavior surrounding
-        literal values,
-        which is that they are converted into bound values and passed
-        separately into the ``execute()`` method of the DBAPI cursor.
-        An offline SQL
-        script needs to have these rendered inline.  While it should
-        always be noted that inline literal values are an **enormous**
-        security hole in an application that handles untrusted input,
-        a schema migration is not run in this context, so
-        literals are safe to render inline, with the caveat that
-        advanced types like dates may not be supported directly
-        by SQLAlchemy.
+        """
+        with self._catch_revision_errors():
+            return cast(
+                tuple[Script, ...],
+                self.revision_map.get_revisions(id_),
+            )
 
-        See :meth:`.Operations.execute` for an example usage of
-        :meth:`.Operations.inline_literal`.
+    def get_all_current(self, id_: tuple[str, ...]) -> set[Script]:
+        with self._catch_revision_errors():
+            return cast(set[Script], self.revision_map._get_all_current(id_))
 
-        The environment can also be configured to attempt to render
-        "literal" values inline automatically, for those simple types
-        that are supported by the dialect; see
-        :paramref:`.EnvironmentContext.configure.literal_binds` for this
-        more recently added feature.
-
-        :param value: The value to render.  Strings, integers, and simple
-         numerics should be supported.   Other types like boolean,
-         dates, etc. may or may not be supported yet by various
-         backends.
-        :param type\_: optional - a :class:`sqlalchemy.types.TypeEngine`
-         subclass stating the type of this value.  In SQLAlchemy
-         expressions, this is usually derived automatically
-         from the Python type of the value itself, as well as
-         based on the context in which the value is used.
+    def get_revision(self, id_: str) -> Script:
+        """Return the :class:`.Script` instance with the given rev id.
 
         .. seealso::
 
-            :paramref:`.EnvironmentContext.configure.literal_binds`
+            :meth:`.ScriptDirectory.get_revisions`
 
         """
-        return sqla_compat._literal_bindparam(None, value, type_=type_)
 
-    def get_bind(self) -> Connection:
-        """Return the current 'bind'.
+        with self._catch_revision_errors():
+            return cast(Script, self.revision_map.get_revision(id_))
 
-        Under normal circumstances, this is the
-        :class:`~sqlalchemy.engine.Connection` currently being used
-        to emit SQL to the database.
+    def as_revision_number(
+        self, id_: str | None
+    ) -> str | tuple[str, ...] | None:
+        """Convert a symbolic revision, i.e. 'head' or 'base', into
+        an actual revision number."""
 
-        In a SQL script context, this value is ``None``. [TODO: verify this]
+        with self._catch_revision_errors():
+            rev, branch_name = self.revision_map._resolve_revision_number(id_)
 
-        """
-        return self.migration_context.impl.bind  # type: ignore[return-value]
+        if not rev:
+            # convert () to None
+            return None
+        elif id_ == "heads":
+            return rev
+        else:
+            return rev[0]
 
-    def run_async(
+    def iterate_revisions(
         self,
-        async_function: Callable[..., Awaitable[_T]],
-        *args: Any,
-        **kw_args: Any,
-    ) -> _T:
-        """Invoke the given asynchronous callable, passing an asynchronous
-        :class:`~sqlalchemy.ext.asyncio.AsyncConnection` as the first
-        argument.
+        upper: str | tuple[str, ...] | None,
+        lower: str | tuple[str, ...] | None,
+        **kw: Any,
+    ) -> Iterator[Script]:
+        """Iterate through script revisions, starting at the given
+        upper revision identifier and ending at the lower.
 
-        This method allows calling async functions from within the
-        synchronous ``upgrade()`` or ``downgrade()`` alembic migration
-        method.
+        The traversal uses strictly the `down_revision`
+        marker inside each migration script, so
+        it is a requirement that upper >= lower,
+        else you'll get nothing back.
 
-        The async connection passed to the callable shares the same
-        transaction as the connection running in the migration context.
+        The iterator yields :class:`.Script` objects.
 
-        Any additional arg or kw_arg passed to this function are passed
-        to the provided async function.
+        .. seealso::
 
-        .. versionadded: 1.11
+            :meth:`.RevisionMap.iterate_revisions`
 
-        .. note::
-
-            This method can be called only when alembic is called using
-            an async dialect.
         """
-        sync_conn = self.get_bind()
-        if sync_conn is None:
-            raise NotImplementedError("Cannot call run_async in SQL mode")
-        if not sync_conn.dialect.is_async:
-            raise ValueError("Cannot call run_async with a sync engine")
-        from sqlalchemy.ext.asyncio import AsyncConnection
-        from sqlalchemy.util import await_only
-
-        async_conn = AsyncConnection._retrieve_proxy_for_target(sync_conn)
-        return await_only(async_function(async_conn, *args, **kw_args))
-
-
-class Operations(AbstractOperations):
-    """Define high level migration operations.
-
-    Each operation corresponds to some schema migration operation,
-    executed against a particular :class:`.MigrationContext`
-    which in turn represents connectivity to a database,
-    or a file output stream.
-
-    While :class:`.Operations` is normally configured as
-    part of the :meth:`.EnvironmentContext.run_migrations`
-    method called from an ``env.py`` script, a standalone
-    :class:`.Operations` instance can be
-    made for use cases external to regular Alembic
-    migrations by passing in a :class:`.MigrationContext`::
-
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-
-        conn = myengine.connect()
-        ctx = MigrationContext.configure(conn)
-        op = Operations(ctx)
-
-        op.alter_column("t", "c", nullable=True)
-
-    Note that as of 0.8, most of the methods on this class are produced
-    dynamically using the :meth:`.Operations.register_operation`
-    method.
-
-    """
-
-    if TYPE_CHECKING:
-        # START STUB FUNCTIONS: op_cls
-        # ### the following stubs are generated by tools/write_pyi.py ###
-        # ### do not edit ###
-
-        def add_column(
-            self,
-            table_name: str,
-            column: Column[Any],
-            *,
-            schema: str | None = None,
-            if_not_exists: bool | None = None,
-            inline_references: bool | None = None,
-            inline_primary_key: bool | None = None,
-        ) -> None:
-            """Issue an "add column" instruction using the current
-            migration context.
-
-            e.g.::
-
-                from alembic import op
-                from sqlalchemy import Column, String
-
-                op.add_column("organization", Column("name", String()))
-
-            The :meth:`.Operations.add_column` method typically corresponds
-            to the SQL command "ALTER TABLE... ADD COLUMN".    Within the scope
-            of this command, the column's name, datatype, nullability,
-            and optional server-generated defaults may be indicated.  Options
-            also exist for control of single-column primary key and foreign key
-            constraints to be generated.
-
-            .. note::
-
-                Not all constraint types may be indicated with this directive.
-                NOT NULL, FOREIGN KEY, and CHECK are honored, PRIMARY KEY
-                is conditionally honored, UNIQUE
-                is currently not.
-
-                As of 1.18.2, the following :class:`~sqlalchemy.schema.Column`
-                parameters are **ignored**:
-
-                * :paramref:`~sqlalchemy.schema.Column.unique` - use the
-                  :meth:`.Operations.create_unique_constraint` method
-                * :paramref:`~sqlalchemy.schema.Column.index` - use the
-                  :meth:`.Operations.create_index` method
-
-            **PRIMARY KEY support**
-
-            The provided :class:`~sqlalchemy.schema.Column` object may include a
-            ``primary_key=True`` directive, indicating the column intends to be
-            part of a primary key constraint.  However by default, the inline
-            "PRIMARY KEY" directive is not emitted, and it's assumed that a
-            separate :meth:`.Operations.create_primary_key` directive will be used
-            to create this constraint, which may potentially include other columns
-            as well as have an explicit name.   To instead render an inline
-            "PRIMARY KEY" directive, the
-            :paramref:`.AddColumnOp.inline_primary_key` parameter may be indicated
-            at the same time as the ``primary_key`` parameter (both are needed)::
-
-                from alembic import op
-                from sqlalchemy import Column, INTEGER
-
-                op.add_column(
-                    "organization",
-                    Column("id", INTEGER, primary_key=True),
-                    inline_primary_key=True
-                )
-
-            The ``primary_key=True`` parameter on
-            :class:`~sqlalchemy.schema.Column` also indicates behaviors such as
-            using the ``SERIAL`` datatype with the PostgreSQL database, which is
-            why two separate, independent parameters are provided to support all
-            combinations.
-
-            .. versionadded:: 1.18.4 Added
-               :paramref:`.AddColumnOp.inline_primary_key`
-               to control use of the ``PRIMARY KEY`` inline directive.
-
-            **FOREIGN KEY support**
-
-            The provided :class:`~sqlalchemy.schema.Column` object may include a
-            :class:`~sqlalchemy.schema.ForeignKey` constraint directive,
-            referencing a remote table name. By default, Alembic will automatically
-            emit a second ALTER statement in order to add the single-column FOREIGN
-            KEY constraint separately::
-
-                from alembic import op
-                from sqlalchemy import Column, INTEGER, ForeignKey
-
-                op.add_column(
-                    "organization",
-                    Column("account_id", INTEGER, ForeignKey("accounts.id")),
-                )
-
-            To render the FOREIGN KEY constraint inline within the ADD COLUMN
-            directive, use the ``inline_references`` parameter. This can improve
-            performance on large tables since the constraint is marked as valid
-            immediately for nullable columns::
-
-                from alembic import op
-                from sqlalchemy import Column, INTEGER, ForeignKey
-
-                op.add_column(
-                    "organization",
-                    Column("account_id", INTEGER, ForeignKey("accounts.id")),
-                    inline_references=True,
-                )
-
-            **Indicating server side defaults**
-
-            The column argument passed to :meth:`.Operations.add_column` is a
-            :class:`~sqlalchemy.schema.Column` construct, used in the same way it's
-            used in SQLAlchemy. In particular, values or functions to be indicated
-            as producing the column's default value on the database side are
-            specified using the ``server_default`` parameter, and not ``default``
-            which only specifies Python-side defaults::
-
-                from alembic import op
-                from sqlalchemy import Column, TIMESTAMP, func
-
-                # specify "DEFAULT NOW" along with the column add
-                op.add_column(
-                    "account",
-                    Column("timestamp", TIMESTAMP, server_default=func.now()),
-                )
-
-            :param table_name: String name of the parent table.
-            :param column: a :class:`sqlalchemy.schema.Column` object
-             representing the new column.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param if_not_exists: If True, adds ``IF NOT EXISTS`` operator
-             when creating the new column for compatible dialects
-
-             .. versionadded:: 1.16.0
-
-            :param inline_references: If True, renders ``FOREIGN KEY`` constraints
-             inline within the ``ADD COLUMN`` directive using ``REFERENCES``
-             syntax, rather than as a separate ``ALTER TABLE ADD CONSTRAINT``
-             statement. This is supported by PostgreSQL, Oracle, MySQL 5.7+, and
-             MariaDB 10.5+.
-
-             .. versionadded:: 1.18.2
-
-            :param inline_primary_key: If True, renders the ``PRIMARY KEY`` phrase
-             inline within the ``ADD COLUMN`` directive.  When not present or
-             False, ``PRIMARY KEY`` is not emitted; it is assumed that the
-             migration script will include an additional
-             :meth:`.Operations.create_primary_key` directive to create a full
-             primary key constraint.
-
-             .. versionadded:: 1.18.4
-
-            """  # noqa: E501
-            ...
-
-        def alter_column(
-            self,
-            table_name: str,
-            column_name: str,
-            *,
-            nullable: bool | None = None,
-            comment: str | Literal[False] | None = False,
-            server_default: _ServerDefaultArgument = False,
-            new_column_name: str | None = None,
-            type_: TypeEngine[Any] | type[TypeEngine[Any]] | None = None,
-            existing_type: (
-                None | TypeEngine[Any] | type[TypeEngine[Any]]
-            ) = None,
-            existing_server_default: _ServerDefaultArgument = False,
-            existing_nullable: bool | None = None,
-            existing_comment: str | None = None,
-            schema: str | None = None,
-            **kw: Any,
-        ) -> None:
-            r"""Issue an "alter column" instruction using the
-            current migration context.
-
-            Generally, only that aspect of the column which
-            is being changed, i.e. name, type, nullability,
-            default, needs to be specified.  Multiple changes
-            can also be specified at once and the backend should
-            "do the right thing", emitting each change either
-            separately or together as the backend allows.
-
-            MySQL has special requirements here, since MySQL
-            cannot ALTER a column without a full specification.
-            When producing MySQL-compatible migration files,
-            it is recommended that the ``existing_type``,
-            ``existing_server_default``, and ``existing_nullable``
-            parameters be present, if not being altered.
-
-            Type changes which are against the SQLAlchemy
-            "schema" types :class:`~sqlalchemy.types.Boolean`
-            and  :class:`~sqlalchemy.types.Enum` may also
-            add or drop constraints which accompany those
-            types on backends that don't support them natively.
-            The ``existing_type`` argument is
-            used in this case to identify and remove a previous
-            constraint that was bound to the type object.
-
-            :param table_name: string name of the target table.
-            :param column_name: string name of the target column,
-             as it exists before the operation begins.
-            :param nullable: Optional; specify ``True`` or ``False``
-             to alter the column's nullability.
-            :param server_default: Optional; specify a string
-             SQL expression, :func:`~sqlalchemy.sql.expression.text`,
-             or :class:`~sqlalchemy.schema.DefaultClause` to indicate
-             an alteration to the column's default value.
-             Set to ``None`` to have the default removed.
-            :param comment: optional string text of a new comment to add to the
-             column.
-            :param new_column_name: Optional; specify a string name here to
-             indicate the new name within a column rename operation.
-            :param type\_: Optional; a :class:`~sqlalchemy.types.TypeEngine`
-             type object to specify a change to the column's type.
-             For SQLAlchemy types that also indicate a constraint (i.e.
-             :class:`~sqlalchemy.types.Boolean`, :class:`~sqlalchemy.types.Enum`),
-             the constraint is also generated.
-            :param autoincrement: set the ``AUTO_INCREMENT`` flag of the column;
-             currently understood by the MySQL dialect.
-            :param existing_type: Optional; a
-             :class:`~sqlalchemy.types.TypeEngine`
-             type object to specify the previous type.   This
-             is required for all MySQL column alter operations that
-             don't otherwise specify a new type, as well as for
-             when nullability is being changed on a SQL Server
-             column.  It is also used if the type is a so-called
-             SQLAlchemy "schema" type which may define a constraint (i.e.
-             :class:`~sqlalchemy.types.Boolean`,
-             :class:`~sqlalchemy.types.Enum`),
-             so that the constraint can be dropped.
-            :param existing_server_default: Optional; The existing
-             default value of the column.   Required on MySQL if
-             an existing default is not being changed; else MySQL
-             removes the default.
-            :param existing_nullable: Optional; the existing nullability
-             of the column.  Required on MySQL if the existing nullability
-             is not being changed; else MySQL sets this to NULL.
-            :param existing_autoincrement: Optional; the existing autoincrement
-             of the column.  Used for MySQL's system of altering a column
-             that specifies ``AUTO_INCREMENT``.
-            :param existing_comment: string text of the existing comment on the
-             column to be maintained.  Required on MySQL if the existing comment
-             on the column is not being changed.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param postgresql_using: String argument which will indicate a
-             SQL expression to render within the Postgresql-specific USING clause
-             within ALTER COLUMN.    This string is taken directly as raw SQL which
-             must explicitly include any necessary quoting or escaping of tokens
-             within the expression.
-
-            """  # noqa: E501
-            ...
-
-        def bulk_insert(
-            self,
-            table: Table | TableClause,
-            rows: list[dict[str, Any]],
-            *,
-            multiinsert: bool = True,
-        ) -> None:
-            """Issue a "bulk insert" operation using the current
-            migration context.
-
-            This provides a means of representing an INSERT of multiple rows
-            which works equally well in the context of executing on a live
-            connection as well as that of generating a SQL script.   In the
-            case of a SQL script, the values are rendered inline into the
-            statement.
-
-            e.g.::
-
-                from alembic import op
-                from datetime import date
-                from sqlalchemy.sql import table, column
-                from sqlalchemy import String, Integer, Date
-
-                # Create an ad-hoc table to use for the insert statement.
-                accounts_table = table(
-                    "account",
-                    column("id", Integer),
-                    column("name", String),
-                    column("create_date", Date),
-                )
-
-                op.bulk_insert(
-                    accounts_table,
-                    [
-                        {
-                            "id": 1,
-                            "name": "John Smith",
-                            "create_date": date(2010, 10, 5),
-                        },
-                        {
-                            "id": 2,
-                            "name": "Ed Williams",
-                            "create_date": date(2007, 5, 27),
-                        },
-                        {
-                            "id": 3,
-                            "name": "Wendy Jones",
-                            "create_date": date(2008, 8, 15),
-                        },
-                    ],
-                )
-
-            When using --sql mode, some datatypes may not render inline
-            automatically, such as dates and other special types.   When this
-            issue is present, :meth:`.Operations.inline_literal` may be used::
-
-                op.bulk_insert(
-                    accounts_table,
-                    [
-                        {
-                            "id": 1,
-                            "name": "John Smith",
-                            "create_date": op.inline_literal("2010-10-05"),
-                        },
-                        {
-                            "id": 2,
-                            "name": "Ed Williams",
-                            "create_date": op.inline_literal("2007-05-27"),
-                        },
-                        {
-                            "id": 3,
-                            "name": "Wendy Jones",
-                            "create_date": op.inline_literal("2008-08-15"),
-                        },
-                    ],
-                    multiinsert=False,
-                )
-
-            When using :meth:`.Operations.inline_literal` in conjunction with
-            :meth:`.Operations.bulk_insert`, in order for the statement to work
-            in "online" (e.g. non --sql) mode, the
-            :paramref:`~.Operations.bulk_insert.multiinsert`
-            flag should be set to ``False``, which will have the effect of
-            individual INSERT statements being emitted to the database, each
-            with a distinct VALUES clause, so that the "inline" values can
-            still be rendered, rather than attempting to pass the values
-            as bound parameters.
-
-            :param table: a table object which represents the target of the INSERT.
-
-            :param rows: a list of dictionaries indicating rows.
-
-            :param multiinsert: when at its default of True and --sql mode is not
-               enabled, the INSERT statement will be executed using
-               "executemany()" style, where all elements in the list of
-               dictionaries are passed as bound parameters in a single
-               list.   Setting this to False results in individual INSERT
-               statements being emitted per parameter set, and is needed
-               in those cases where non-literal values are present in the
-               parameter sets.
-
-            """  # noqa: E501
-            ...
-
-        def create_check_constraint(
-            self,
-            constraint_name: str | None,
-            table_name: str,
-            condition: str | ColumnElement[bool] | TextClause,
-            *,
-            schema: str | None = None,
-            **kw: Any,
-        ) -> None:
-            """Issue a "create check constraint" instruction using the
-            current migration context.
-
-            e.g.::
-
-                from alembic import op
-                from sqlalchemy.sql import column, func
-
-                op.create_check_constraint(
-                    "ck_user_name_len",
-                    "user",
-                    func.len(column("name")) > 5,
-                )
-
-            CHECK constraints are usually against a SQL expression, so ad-hoc
-            table metadata is usually needed.   The function will convert the given
-            arguments into a :class:`sqlalchemy.schema.CheckConstraint` bound
-            to an anonymous table in order to emit the CREATE statement.
-
-            :param name: Name of the check constraint.  The name is necessary
-             so that an ALTER statement can be emitted.  For setups that
-             use an automated naming scheme such as that described at
-             :ref:`sqla:constraint_naming_conventions`,
-             ``name`` here can be ``None``, as the event listener will
-             apply the name to the constraint object when it is associated
-             with the table.
-            :param table_name: String name of the source table.
-            :param condition: SQL expression that's the condition of the
-             constraint. Can be a string or SQLAlchemy expression language
-             structure.
-            :param deferrable: optional bool. If set, emit DEFERRABLE or
-             NOT DEFERRABLE when issuing DDL for this constraint.
-            :param initially: optional string. If set, emit INITIALLY <value>
-             when issuing DDL for this constraint.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-
-            """  # noqa: E501
-            ...
-
-        def create_exclude_constraint(
-            self,
-            constraint_name: str,
-            table_name: str,
-            *elements: Any,
-            **kw: Any,
-        ) -> Table | None:
-            """Issue an alter to create an EXCLUDE constraint using the
-            current migration context.
-
-            .. note::  This method is Postgresql specific, and additionally
-               requires at least SQLAlchemy 1.0.
-
-            e.g.::
-
-                from alembic import op
-
-                op.create_exclude_constraint(
-                    "user_excl",
-                    "user",
-                    ("period", "&&"),
-                    ("group", "="),
-                    where=("group != 'some group'"),
-                )
-
-            Note that the expressions work the same way as that of
-            the ``ExcludeConstraint`` object itself; if plain strings are
-            passed, quoting rules must be applied manually.
-
-            :param name: Name of the constraint.
-            :param table_name: String name of the source table.
-            :param elements: exclude conditions.
-            :param where: SQL expression or SQL string with optional WHERE
-             clause.
-            :param deferrable: optional bool. If set, emit DEFERRABLE or
-             NOT DEFERRABLE when issuing DDL for this constraint.
-            :param initially: optional string. If set, emit INITIALLY <value>
-             when issuing DDL for this constraint.
-            :param schema: Optional schema name to operate within.
-
-            """  # noqa: E501
-            ...
-
-        def create_foreign_key(
-            self,
-            constraint_name: str | None,
-            source_table: str,
-            referent_table: str,
-            local_cols: list[str],
-            remote_cols: list[str],
-            *,
-            onupdate: str | None = None,
-            ondelete: str | None = None,
-            deferrable: bool | None = None,
-            initially: str | None = None,
-            match: str | None = None,
-            source_schema: str | None = None,
-            referent_schema: str | None = None,
-            **dialect_kw: Any,
-        ) -> None:
-            """Issue a "create foreign key" instruction using the
-            current migration context.
-
-            e.g.::
-
-                from alembic import op
-
-                op.create_foreign_key(
-                    "fk_user_address",
-                    "address",
-                    "user",
-                    ["user_id"],
-                    ["id"],
-                )
-
-            This internally generates a :class:`~sqlalchemy.schema.Table` object
-            containing the necessary columns, then generates a new
-            :class:`~sqlalchemy.schema.ForeignKeyConstraint`
-            object which it then associates with the
-            :class:`~sqlalchemy.schema.Table`.
-            Any event listeners associated with this action will be fired
-            off normally.   The :class:`~sqlalchemy.schema.AddConstraint`
-            construct is ultimately used to generate the ALTER statement.
-
-            :param constraint_name: Name of the foreign key constraint.  The name
-             is necessary so that an ALTER statement can be emitted.  For setups
-             that use an automated naming scheme such as that described at
-             :ref:`sqla:constraint_naming_conventions`,
-             ``name`` here can be ``None``, as the event listener will
-             apply the name to the constraint object when it is associated
-             with the table.
-            :param source_table: String name of the source table.
-            :param referent_table: String name of the destination table.
-            :param local_cols: a list of string column names in the
-             source table.
-            :param remote_cols: a list of string column names in the
-             remote table.
-            :param onupdate: Optional string. If set, emit ON UPDATE <value> when
-             issuing DDL for this constraint. Typical values include CASCADE,
-             DELETE and RESTRICT.
-            :param ondelete: Optional string. If set, emit ON DELETE <value> when
-             issuing DDL for this constraint. Typical values include CASCADE,
-             DELETE and RESTRICT.
-            :param deferrable: optional bool. If set, emit DEFERRABLE or NOT
-             DEFERRABLE when issuing DDL for this constraint.
-            :param source_schema: Optional schema name of the source table.
-            :param referent_schema: Optional schema name of the destination table.
-
-            """  # noqa: E501
-            ...
-
-        def create_index(
-            self,
-            index_name: str | None,
-            table_name: str,
-            columns: Sequence[str | TextClause | ColumnElement[Any]],
-            *,
-            schema: str | None = None,
-            unique: bool = False,
-            if_not_exists: bool | None = None,
-            **kw: Any,
-        ) -> None:
-            r"""Issue a "create index" instruction using the current
-            migration context.
-
-            e.g.::
-
-                from alembic import op
-
-                op.create_index("ik_test", "t1", ["foo", "bar"])
-
-            Functional indexes can be produced by using the
-            :func:`sqlalchemy.sql.expression.text` construct::
-
-                from alembic import op
-                from sqlalchemy import text
-
-                op.create_index("ik_test", "t1", [text("lower(foo)")])
-
-            :param index_name: name of the index.
-            :param table_name: name of the owning table.
-            :param columns: a list consisting of string column names and/or
-             :func:`~sqlalchemy.sql.expression.text` constructs.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param unique: If True, create a unique index.
-
-            :param quote: Force quoting of this column's name on or off,
-             corresponding to ``True`` or ``False``. When left at its default
-             of ``None``, the column identifier will be quoted according to
-             whether the name is case sensitive (identifiers with at least one
-             upper case character are treated as case sensitive), or if it's a
-             reserved word. This flag is only needed to force quoting of a
-             reserved word which is not known by the SQLAlchemy dialect.
-
-            :param if_not_exists: If True, adds IF NOT EXISTS operator when
-             creating the new index.
-
-             .. versionadded:: 1.12.0
-
-            :param \**kw: Additional keyword arguments not mentioned above are
-             dialect specific, and passed in the form
-             ``<dialectname>_<argname>``.
-             See the documentation regarding an individual dialect at
-             :ref:`dialect_toplevel` for detail on documented arguments.
-
-            """  # noqa: E501
-            ...
-
-        def create_primary_key(
-            self,
-            constraint_name: str | None,
-            table_name: str,
-            columns: list[str],
-            *,
-            schema: str | None = None,
-        ) -> None:
-            """Issue a "create primary key" instruction using the current
-            migration context.
-
-            e.g.::
-
-                from alembic import op
-
-                op.create_primary_key("pk_my_table", "my_table", ["id", "version"])
-
-            This internally generates a :class:`~sqlalchemy.schema.Table` object
-            containing the necessary columns, then generates a new
-            :class:`~sqlalchemy.schema.PrimaryKeyConstraint`
-            object which it then associates with the
-            :class:`~sqlalchemy.schema.Table`.
-            Any event listeners associated with this action will be fired
-            off normally.   The :class:`~sqlalchemy.schema.AddConstraint`
-            construct is ultimately used to generate the ALTER statement.
-
-            :param constraint_name: Name of the primary key constraint.  The name
-             is necessary so that an ALTER statement can be emitted.  For setups
-             that use an automated naming scheme such as that described at
-             :ref:`sqla:constraint_naming_conventions`
-             ``name`` here can be ``None``, as the event listener will
-             apply the name to the constraint object when it is associated
-             with the table.
-            :param table_name: String name of the target table.
-            :param columns: a list of string column names to be applied to the
-             primary key constraint.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-
-            """  # noqa: E501
-            ...
-
-        def create_table(
-            self,
-            table_name: str,
-            *columns: SchemaItem,
-            if_not_exists: bool | None = None,
-            **kw: Any,
-        ) -> Table:
-            r"""Issue a "create table" instruction using the current migration
-            context.
-
-            This directive receives an argument list similar to that of the
-            traditional :class:`sqlalchemy.schema.Table` construct, but without the
-            metadata::
-
-                from sqlalchemy import INTEGER, VARCHAR, NVARCHAR, Column
-                from alembic import op
-
-                op.create_table(
-                    "account",
-                    Column("id", INTEGER, primary_key=True),
-                    Column("name", VARCHAR(50), nullable=False),
-                    Column("description", NVARCHAR(200)),
-                    Column("timestamp", TIMESTAMP, server_default=func.now()),
-                )
-
-            Note that :meth:`.create_table` accepts
-            :class:`~sqlalchemy.schema.Column`
-            constructs directly from the SQLAlchemy library.  In particular,
-            default values to be created on the database side are
-            specified using the ``server_default`` parameter, and not
-            ``default`` which only specifies Python-side defaults::
-
-                from alembic import op
-                from sqlalchemy import Column, TIMESTAMP, func
-
-                # specify "DEFAULT NOW" along with the "timestamp" column
-                op.create_table(
-                    "account",
-                    Column("id", INTEGER, primary_key=True),
-                    Column("timestamp", TIMESTAMP, server_default=func.now()),
-                )
-
-            The function also returns a newly created
-            :class:`~sqlalchemy.schema.Table` object, corresponding to the table
-            specification given, which is suitable for
-            immediate SQL operations, in particular
-            :meth:`.Operations.bulk_insert`::
-
-                from sqlalchemy import INTEGER, VARCHAR, NVARCHAR, Column
-                from alembic import op
-
-                account_table = op.create_table(
-                    "account",
-                    Column("id", INTEGER, primary_key=True),
-                    Column("name", VARCHAR(50), nullable=False),
-                    Column("description", NVARCHAR(200)),
-                    Column("timestamp", TIMESTAMP, server_default=func.now()),
-                )
-
-                op.bulk_insert(
-                    account_table,
-                    [
-                        {"name": "A1", "description": "account 1"},
-                        {"name": "A2", "description": "account 2"},
-                    ],
-                )
-
-            :param table_name: Name of the table
-            :param \*columns: collection of :class:`~sqlalchemy.schema.Column`
-             objects within
-             the table, as well as optional :class:`~sqlalchemy.schema.Constraint`
-             objects
-             and :class:`~.sqlalchemy.schema.Index` objects.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param if_not_exists: If True, adds IF NOT EXISTS operator when
-             creating the new table.
-
-             .. versionadded:: 1.13.3
-            :param \**kw: Other keyword arguments are passed to the underlying
-             :class:`sqlalchemy.schema.Table` object created for the command.
-
-            :return: the :class:`~sqlalchemy.schema.Table` object corresponding
-             to the parameters given.
-
-            """  # noqa: E501
-            ...
-
-        def create_table_comment(
-            self,
-            table_name: str,
-            comment: str | None,
-            *,
-            existing_comment: str | None = None,
-            schema: str | None = None,
-        ) -> None:
-            """Emit a COMMENT ON operation to set the comment for a table.
-
-            :param table_name: string name of the target table.
-            :param comment: string value of the comment being registered against
-             the specified table.
-            :param existing_comment: String value of a comment
-             already registered on the specified table, used within autogenerate
-             so that the operation is reversible, but not required for direct
-             use.
-
-            .. seealso::
-
-                :meth:`.Operations.drop_table_comment`
-
-                :paramref:`.Operations.alter_column.comment`
-
-            """  # noqa: E501
-            ...
-
-        def create_unique_constraint(
-            self,
-            constraint_name: str | None,
-            table_name: str,
-            columns: Sequence[str],
-            *,
-            schema: str | None = None,
-            **kw: Any,
-        ) -> Any:
-            """Issue a "create unique constraint" instruction using the
-            current migration context.
-
-            e.g.::
-
-                from alembic import op
-                op.create_unique_constraint("uq_user_name", "user", ["name"])
-
-            This internally generates a :class:`~sqlalchemy.schema.Table` object
-            containing the necessary columns, then generates a new
-            :class:`~sqlalchemy.schema.UniqueConstraint`
-            object which it then associates with the
-            :class:`~sqlalchemy.schema.Table`.
-            Any event listeners associated with this action will be fired
-            off normally.   The :class:`~sqlalchemy.schema.AddConstraint`
-            construct is ultimately used to generate the ALTER statement.
-
-            :param name: Name of the unique constraint.  The name is necessary
-             so that an ALTER statement can be emitted.  For setups that
-             use an automated naming scheme such as that described at
-             :ref:`sqla:constraint_naming_conventions`,
-             ``name`` here can be ``None``, as the event listener will
-             apply the name to the constraint object when it is associated
-             with the table.
-            :param table_name: String name of the source table.
-            :param columns: a list of string column names in the
-             source table.
-            :param deferrable: optional bool. If set, emit DEFERRABLE or
-             NOT DEFERRABLE when issuing DDL for this constraint.
-            :param initially: optional string. If set, emit INITIALLY <value>
-             when issuing DDL for this constraint.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-
-            """  # noqa: E501
-            ...
-
-        def drop_column(
-            self,
-            table_name: str,
-            column_name: str,
-            *,
-            schema: str | None = None,
-            **kw: Any,
-        ) -> None:
-            """Issue a "drop column" instruction using the current
-            migration context.
-
-            e.g.::
-
-                drop_column("organization", "account_id")
-
-            :param table_name: name of table
-            :param column_name: name of column
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param if_exists: If True, adds IF EXISTS operator when
-             dropping the new column for compatible dialects
-
-             .. versionadded:: 1.16.0
-
-            :param mssql_drop_check: Optional boolean.  When ``True``, on
-             Microsoft SQL Server only, first
-             drop the CHECK constraint on the column using a
-             SQL-script-compatible
-             block that selects into a @variable from sys.check_constraints,
-             then exec's a separate DROP CONSTRAINT for that constraint.
-            :param mssql_drop_default: Optional boolean.  When ``True``, on
-             Microsoft SQL Server only, first
-             drop the DEFAULT constraint on the column using a
-             SQL-script-compatible
-             block that selects into a @variable from sys.default_constraints,
-             then exec's a separate DROP CONSTRAINT for that default.
-            :param mssql_drop_foreign_key: Optional boolean.  When ``True``, on
-             Microsoft SQL Server only, first
-             drop a single FOREIGN KEY constraint on the column using a
-             SQL-script-compatible
-             block that selects into a @variable from
-             sys.foreign_keys/sys.foreign_key_columns,
-             then exec's a separate DROP CONSTRAINT for that default.  Only
-             works if the column has exactly one FK constraint which refers to
-             it, at the moment.
-            """  # noqa: E501
-            ...
-
-        def drop_constraint(
-            self,
-            constraint_name: str,
-            table_name: str,
-            type_: str | None = None,
-            *,
-            schema: str | None = None,
-            if_exists: bool | None = None,
-        ) -> None:
-            r"""Drop a constraint of the given name, typically via DROP CONSTRAINT.
-
-            :param constraint_name: name of the constraint.
-            :param table_name: table name.
-            :param type\_: optional, required on MySQL.  can be
-             'foreignkey', 'primary', 'unique', or 'check'.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param if_exists: If True, adds IF EXISTS operator when
-             dropping the constraint
-
-             .. versionadded:: 1.16.0
-
-            """  # noqa: E501
-            ...
-
-        def drop_index(
-            self,
-            index_name: str,
-            table_name: str | None = None,
-            *,
-            schema: str | None = None,
-            if_exists: bool | None = None,
-            **kw: Any,
-        ) -> None:
-            r"""Issue a "drop index" instruction using the current
-            migration context.
-
-            e.g.::
-
-                drop_index("accounts")
-
-            :param index_name: name of the index.
-            :param table_name: name of the owning table.  Some
-             backends such as Microsoft SQL Server require this.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-
-            :param if_exists: If True, adds IF EXISTS operator when
-             dropping the index.
-
-             .. versionadded:: 1.12.0
-
-            :param \**kw: Additional keyword arguments not mentioned above are
-             dialect specific, and passed in the form
-             ``<dialectname>_<argname>``.
-             See the documentation regarding an individual dialect at
-             :ref:`dialect_toplevel` for detail on documented arguments.
-
-            """  # noqa: E501
-            ...
-
-        def drop_table(
-            self,
-            table_name: str,
-            *,
-            schema: str | None = None,
-            if_exists: bool | None = None,
-            **kw: Any,
-        ) -> None:
-            r"""Issue a "drop table" instruction using the current
-            migration context.
-
-
-            e.g.::
-
-                drop_table("accounts")
-
-            :param table_name: Name of the table
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-            :param if_exists: If True, adds IF EXISTS operator when
-             dropping the table.
-
-             .. versionadded:: 1.13.3
-            :param \**kw: Other keyword arguments are passed to the underlying
-             :class:`sqlalchemy.schema.Table` object created for the command.
-
-            """  # noqa: E501
-            ...
-
-        def drop_table_comment(
-            self,
-            table_name: str,
-            *,
-            existing_comment: str | None = None,
-            schema: str | None = None,
-        ) -> None:
-            """Issue a "drop table comment" operation to
-            remove an existing comment set on a table.
-
-            :param table_name: string name of the target table.
-            :param existing_comment: An optional string value of a comment already
-             registered on the specified table.
-
-            .. seealso::
-
-                :meth:`.Operations.create_table_comment`
-
-                :paramref:`.Operations.alter_column.comment`
-
-            """  # noqa: E501
-            ...
-
-        def execute(
-            self,
-            sqltext: Executable | str,
-            *,
-            execution_options: dict[str, Any] | None = None,
-        ) -> None:
-            r"""Execute the given SQL using the current migration context.
-
-            The given SQL can be a plain string, e.g.::
-
-                op.execute("INSERT INTO table (foo) VALUES ('some value')")
-
-            Or it can be any kind of Core SQL Expression construct, such as
-            below where we use an update construct::
-
-                from sqlalchemy.sql import table, column
-                from sqlalchemy import String
-                from alembic import op
-
-                account = table("account", column("name", String))
-                op.execute(
-                    account.update()
-                    .where(account.c.name == op.inline_literal("account 1"))
-                    .values({"name": op.inline_literal("account 2")})
-                )
-
-            Above, we made use of the SQLAlchemy
-            :func:`sqlalchemy.sql.expression.table` and
-            :func:`sqlalchemy.sql.expression.column` constructs to make a brief,
-            ad-hoc table construct just for our UPDATE statement.  A full
-            :class:`~sqlalchemy.schema.Table` construct of course works perfectly
-            fine as well, though note it's a recommended practice to at least
-            ensure the definition of a table is self-contained within the migration
-            script, rather than imported from a module that may break compatibility
-            with older migrations.
-
-            In a SQL script context, the statement is emitted directly to the
-            output stream.   There is *no* return result, however, as this
-            function is oriented towards generating a change script
-            that can run in "offline" mode.     Additionally, parameterized
-            statements are discouraged here, as they *will not work* in offline
-            mode.  Above, we use :meth:`.inline_literal` where parameters are
-            to be used.
-
-            For full interaction with a connected database where parameters can
-            also be used normally, use the "bind" available from the context::
-
-                from alembic import op
-
-                connection = op.get_bind()
-
-                connection.execute(
-                    account.update()
-                    .where(account.c.name == "account 1")
-                    .values({"name": "account 2"})
-                )
-
-            Additionally, when passing the statement as a plain string, it is first
-            coerced into a :func:`sqlalchemy.sql.expression.text` construct
-            before being passed along.  In the less likely case that the
-            literal SQL string contains a colon, it must be escaped with a
-            backslash, as::
-
-               op.execute(r"INSERT INTO table (foo) VALUES ('\:colon_value')")
-
-
-            :param sqltext: Any legal SQLAlchemy expression, including:
-
-            * a string
-            * a :func:`sqlalchemy.sql.expression.text` construct.
-            * a :func:`sqlalchemy.sql.expression.insert` construct.
-            * a :func:`sqlalchemy.sql.expression.update` construct.
-            * a :func:`sqlalchemy.sql.expression.delete` construct.
-            * Any "executable" described in SQLAlchemy Core documentation,
-              noting that no result set is returned.
-
-            .. note::  when passing a plain string, the statement is coerced into
-               a :func:`sqlalchemy.sql.expression.text` construct. This construct
-               considers symbols with colons, e.g. ``:foo`` to be bound parameters.
-               To avoid this, ensure that colon symbols are escaped, e.g.
-               ``\:foo``.
-
-            :param execution_options: Optional dictionary of
-             execution options, will be passed to
-             :meth:`sqlalchemy.engine.Connection.execution_options`.
-            """  # noqa: E501
-            ...
-
-        def rename_table(
-            self,
-            old_table_name: str,
-            new_table_name: str,
-            *,
-            schema: str | None = None,
-        ) -> None:
-            """Emit an ALTER TABLE to rename a table.
-
-            :param old_table_name: old name.
-            :param new_table_name: new name.
-            :param schema: Optional schema name to operate within.  To control
-             quoting of the schema outside of the default behavior, use
-             the SQLAlchemy construct
-             :class:`~sqlalchemy.sql.elements.quoted_name`.
-
-            """  # noqa: E501
-            ...
-
-        # END STUB FUNCTIONS: op_cls
-
-
-class BatchOperations(AbstractOperations):
-    """Modifies the interface :class:`.Operations` for batch mode.
-
-    This basically omits the ``table_name`` and ``schema`` parameters
-    from associated methods, as these are a given when running under batch
-    mode.
-
-    .. seealso::
-
-        :meth:`.Operations.batch_alter_table`
-
-    Note that as of 0.8, most of the methods on this class are produced
-    dynamically using the :meth:`.Operations.register_operation`
-    method.
-
-    """
-
-    impl: BatchOperationsImpl
-
-    def _noop(self, operation: Any) -> NoReturn:
-        raise NotImplementedError(
-            "The %s method does not apply to a batch table alter operation."
-            % operation
+        return cast(
+            Iterator[Script],
+            self.revision_map.iterate_revisions(upper, lower, **kw),
         )
 
-    if TYPE_CHECKING:
-        # START STUB FUNCTIONS: batch_op
-        # ### the following stubs are generated by tools/write_pyi.py ###
-        # ### do not edit ###
+    def get_current_head(self) -> str | None:
+        """Return the current head revision.
 
-        def add_column(
-            self,
-            column: Column[Any],
-            *,
-            insert_before: str | None = None,
-            insert_after: str | None = None,
-            if_not_exists: bool | None = None,
-            inline_references: bool | None = None,
-            inline_primary_key: bool | None = None,
-        ) -> None:
-            """Issue an "add column" instruction using the current
-            batch migration context.
+        If the script directory has multiple heads
+        due to branching, an error is raised;
+        :meth:`.ScriptDirectory.get_heads` should be
+        preferred.
 
-            .. seealso::
+        :return: a string revision number.
 
-                :meth:`.Operations.add_column`
+        .. seealso::
 
-            """  # noqa: E501
-            ...
+            :meth:`.ScriptDirectory.get_heads`
 
-        def alter_column(
-            self,
-            column_name: str,
-            *,
-            nullable: bool | None = None,
-            comment: str | Literal[False] | None = False,
-            server_default: _ServerDefaultArgument = False,
-            new_column_name: str | None = None,
-            type_: TypeEngine[Any] | type[TypeEngine[Any]] | None = None,
-            existing_type: (
-                None | TypeEngine[Any] | type[TypeEngine[Any]]
-            ) = None,
-            existing_server_default: _ServerDefaultArgument = False,
-            existing_nullable: bool | None = None,
-            existing_comment: str | None = None,
-            insert_before: str | None = None,
-            insert_after: str | None = None,
-            **kw: Any,
-        ) -> None:
-            """Issue an "alter column" instruction using the current
-            batch migration context.
+        """
+        with self._catch_revision_errors(
+            multiple_heads=(
+                "The script directory has multiple heads (due to branching)."
+                "Please use get_heads(), or merge the branches using "
+                "alembic merge."
+            )
+        ):
+            return self.revision_map.get_current_head()
 
-            Parameters are the same as that of :meth:`.Operations.alter_column`,
-            as well as the following option(s):
+    def get_heads(self, consider_depends_on: bool = False) -> list[str]:
+        """Return all "versioned head" revisions as strings.
 
-            :param insert_before: String name of an existing column which this
-             column should be placed before, when creating the new table.
+        This is normally a list of length one,
+        unless branches are present.  The
+        :meth:`.ScriptDirectory.get_current_head()` method
+        can be used normally when a script directory
+        has only one head.
 
-            :param insert_after: String name of an existing column which this
-             column should be placed after, when creating the new table.  If
-             both :paramref:`.BatchOperations.alter_column.insert_before`
-             and :paramref:`.BatchOperations.alter_column.insert_after` are
-             omitted, the column is inserted after the last existing column
-             in the table.
+        :param consider_depends_on: if True, head revisions that are
+         also a dependency of another revision via
+         :paramref:`.Operations.create_revision.depends_on` will not
+         be included in the returned list, matching the effective heads
+         that would be present in the ``alembic_version`` table after
+         running all upgrades.
 
-            .. seealso::
+         .. versionadded:: 1.18.5
 
-                :meth:`.Operations.alter_column`
+        :return: a list of string revision numbers.
+        """
+        if consider_depends_on:
+            return list(self.revision_map._real_heads)
+        return list(self.revision_map.heads)
+
+    def get_base(self) -> str | None:
+        """Return the "base" revision as a string.
+
+        This is the revision number of the script that
+        has a ``down_revision`` of None.
+
+        If the script directory has multiple bases, an error is raised;
+        :meth:`.ScriptDirectory.get_bases` should be
+        preferred.
+
+        """
+        bases = self.get_bases()
+        if len(bases) > 1:
+            raise util.CommandError(
+                "The script directory has multiple bases. "
+                "Please use get_bases()."
+            )
+        elif bases:
+            return bases[0]
+        else:
+            return None
+
+    def get_bases(self) -> list[str]:
+        """return all "base" revisions as strings.
+
+        This is the revision number of all scripts that
+        have a ``down_revision`` of None.
+
+        """
+        return list(self.revision_map.bases)
+
+    def _upgrade_revs(
+        self, destination: str, current_rev: str
+    ) -> list[RevisionStep]:
+        with self._catch_revision_errors(
+            ancestor="Destination %(end)s is not a valid upgrade "
+            "target from current head(s)",
+            end=destination,
+        ):
+            revs = self.iterate_revisions(
+                destination, current_rev, implicit_base=True
+            )
+            return [
+                migration.MigrationStep.upgrade_from_script(
+                    self.revision_map, script
+                )
+                for script in reversed(list(revs))
+            ]
+
+    def _downgrade_revs(
+        self, destination: str, current_rev: str | None
+    ) -> list[RevisionStep]:
+        with self._catch_revision_errors(
+            ancestor="Destination %(end)s is not a valid downgrade "
+            "target from current head(s)",
+            end=destination,
+        ):
+            revs = self.iterate_revisions(
+                current_rev, destination, select_for_downgrade=True
+            )
+            return [
+                migration.MigrationStep.downgrade_from_script(
+                    self.revision_map, script
+                )
+                for script in revs
+            ]
+
+    def _stamp_revs(
+        self, revision: _RevIdType, heads: _RevIdType
+    ) -> list[StampStep]:
+        with self._catch_revision_errors(
+            multiple_heads="Multiple heads are present; please specify a "
+            "single target revision"
+        ):
+            heads_revs = self.get_revisions(heads)
+
+            steps = []
+
+            if not revision:
+                revision = "base"
+
+            filtered_heads: list[Script] = []
+            for rev in util.to_tuple(revision):
+                if rev:
+                    filtered_heads.extend(
+                        self.revision_map.filter_for_lineage(
+                            cast(Sequence[Script], heads_revs),
+                            rev,
+                            include_dependencies=True,
+                        )
+                    )
+            filtered_heads = util.unique_list(filtered_heads)
+
+            dests = self.get_revisions(revision) or [None]
+
+            for dest in dests:
+                if dest is None:
+                    # dest is 'base'.  Return a "delete branch" migration
+                    # for all applicable heads.
+                    steps.extend(
+                        [
+                            migration.StampStep(
+                                head.revision,
+                                None,
+                                False,
+                                True,
+                                self.revision_map,
+                            )
+                            for head in filtered_heads
+                        ]
+                    )
+                    continue
+                elif dest in filtered_heads:
+                    # the dest is already in the version table, do nothing.
+                    continue
+
+                # figure out if the dest is a descendant or an
+                # ancestor of the selected nodes
+                descendants = set(
+                    self.revision_map._get_descendant_nodes([dest])
+                )
+                ancestors = set(self.revision_map._get_ancestor_nodes([dest]))
+
+                if descendants.intersection(filtered_heads):
+                    # heads are above the target, so this is a downgrade.
+                    # we can treat them as a "merge", single step.
+                    assert not ancestors.intersection(filtered_heads)
+                    todo_heads = [head.revision for head in filtered_heads]
+                    step = migration.StampStep(
+                        todo_heads,
+                        dest.revision,
+                        False,
+                        False,
+                        self.revision_map,
+                    )
+                    steps.append(step)
+                    continue
+                elif ancestors.intersection(filtered_heads):
+                    # heads are below the target, so this is an upgrade.
+                    # we can treat them as a "merge", single step.
+                    todo_heads = [head.revision for head in filtered_heads]
+                    step = migration.StampStep(
+                        todo_heads,
+                        dest.revision,
+                        True,
+                        False,
+                        self.revision_map,
+                    )
+                    steps.append(step)
+                    continue
+                else:
+                    # destination is in a branch not represented,
+                    # treat it as new branch
+                    step = migration.StampStep(
+                        (), dest.revision, True, True, self.revision_map
+                    )
+                    steps.append(step)
+                    continue
+
+            return steps
+
+    def run_env(self) -> None:
+        """Run the script environment.
+
+        This basically runs the ``env.py`` script present
+        in the migration environment.   It is called exclusively
+        by the command functions in :mod:`alembic.command`.
 
 
-            """  # noqa: E501
-            ...
+        """
+        util.load_python_file(self.dir, "env.py")
 
-        def create_check_constraint(
-            self,
-            constraint_name: str,
-            condition: str | ColumnElement[bool] | TextClause,
-            **kw: Any,
-        ) -> None:
-            """Issue a "create check constraint" instruction using the
-            current batch migration context.
+    @property
+    def env_py_location(self) -> str:
+        return str(Path(self.dir, "env.py"))
 
-            The batch form of this call omits the ``source`` and ``schema``
-            arguments from the call.
+    def _append_template(self, src: Path, dest: Path, **kw: Any) -> None:
+        with util.status(
+            f"Appending to existing {dest.absolute()}",
+            **self.messaging_opts,
+        ):
+            util.template_to_file(
+                src,
+                dest,
+                self.output_encoding,
+                append_with_newlines=True,
+                **kw,
+            )
 
-            .. seealso::
+    def _generate_template(self, src: Path, dest: Path, **kw: Any) -> None:
+        with util.status(
+            f"Generating {dest.absolute()}", **self.messaging_opts
+        ):
+            util.template_to_file(src, dest, self.output_encoding, **kw)
 
-                :meth:`.Operations.create_check_constraint`
+    def _copy_file(self, src: Path, dest: Path) -> None:
+        with util.status(
+            f"Generating {dest.absolute()}", **self.messaging_opts
+        ):
+            shutil.copy(src, dest)
 
-            """  # noqa: E501
-            ...
+    def _ensure_directory(self, path: Path) -> None:
+        path = path.absolute()
+        if not path.exists():
+            with util.status(
+                f"Creating directory {path}", **self.messaging_opts
+            ):
+                os.makedirs(path)
 
-        def create_exclude_constraint(
-            self, constraint_name: str, *elements: Any, **kw: Any
-        ) -> Table | None:
-            """Issue a "create exclude constraint" instruction using the
-            current batch migration context.
+    def _generate_create_date(self) -> datetime.datetime:
+        if self.timezone is not None:
+            if ZoneInfo is None:
+                raise util.CommandError(
+                    "Python >= 3.9 is required for timezone support or "
+                    "the 'backports.zoneinfo' package must be installed."
+                )
+            # First, assume correct capitalization
+            try:
+                tzinfo = ZoneInfo(self.timezone)
+            except ZoneInfoNotFoundError:
+                tzinfo = None
+            if tzinfo is None:
+                try:
+                    tzinfo = ZoneInfo(self.timezone.upper())
+                except ZoneInfoNotFoundError:
+                    raise util.CommandError(
+                        "Can't locate timezone: %s" % self.timezone
+                    ) from None
 
-            .. note::  This method is Postgresql specific, and additionally
-               requires at least SQLAlchemy 1.0.
+            create_date = datetime.datetime.now(
+                tz=datetime.timezone.utc
+            ).astimezone(tzinfo)
+        else:
+            create_date = datetime.datetime.now()
+        return create_date
 
-            .. seealso::
+    def generate_revision(
+        self,
+        revid: str,
+        message: str | None,
+        head: _RevIdType | None = None,
+        splice: bool | None = False,
+        branch_labels: _RevIdType | None = None,
+        version_path: str | os.PathLike[str] | None = None,
+        file_template: str | None = None,
+        depends_on: _RevIdType | None = None,
+        **kw: Any,
+    ) -> Script | None:
+        """Generate a new revision file.
 
-                :meth:`.Operations.create_exclude_constraint`
+        This runs the ``script.py.mako`` template, given
+        template arguments, and creates a new file.
 
-            """  # noqa: E501
-            ...
+        :param revid: String revision id.  Typically this
+         comes from ``alembic.util.rev_id()``.
+        :param message: the revision message, the one passed
+         by the -m argument to the ``revision`` command.
+        :param head: the head revision to generate against.  Defaults
+         to the current "head" if no branches are present, else raises
+         an exception.
+        :param splice: if True, allow the "head" version to not be an
+         actual head; otherwise, the selected head must be a head
+         (e.g. endpoint) revision.
 
-        def create_foreign_key(
-            self,
-            constraint_name: str | None,
-            referent_table: str,
-            local_cols: list[str],
-            remote_cols: list[str],
-            *,
-            referent_schema: str | None = None,
-            onupdate: str | None = None,
-            ondelete: str | None = None,
-            deferrable: bool | None = None,
-            initially: str | None = None,
-            match: str | None = None,
-            **dialect_kw: Any,
-        ) -> None:
-            """Issue a "create foreign key" instruction using the
-            current batch migration context.
+        """
+        if head is None:
+            head = "head"
 
-            The batch form of this call omits the ``source`` and ``source_schema``
-            arguments from the call.
+        try:
+            Script.verify_rev_id(revid)
+        except revision.RevisionError as err:
+            raise util.CommandError(err.args[0]) from err
 
-            e.g.::
+        with self._catch_revision_errors(
+            multiple_heads=(
+                "Multiple heads are present; please specify the head "
+                "revision on which the new revision should be based, "
+                "or perform a merge."
+            )
+        ):
+            heads = cast(
+                tuple[Optional["Revision"], ...],
+                self.revision_map.get_revisions(head),
+            )
+            for h in heads:
+                assert h != "base"  # type: ignore[comparison-overlap]
 
-                with batch_alter_table("address") as batch_op:
-                    batch_op.create_foreign_key(
-                        "fk_user_address",
-                        "user",
-                        ["user_id"],
-                        ["id"],
+        if len(set(heads)) != len(heads):
+            raise util.CommandError("Duplicate head revisions specified")
+
+        create_date = self._generate_create_date()
+
+        if version_path is None:
+            if len(self._version_locations) > 1:
+                for head_ in heads:
+                    if head_ is not None:
+                        assert isinstance(head_, Script)
+                        version_path = head_._script_path.parent
+                        break
+                else:
+                    raise util.CommandError(
+                        "Multiple version locations present, "
+                        "please specify --version-path"
+                    )
+            else:
+                version_path = self._singular_version_location
+        else:
+            version_path = Path(version_path)
+
+        assert isinstance(version_path, Path)
+        norm_path = version_path.absolute()
+        for vers_path in self._version_locations:
+            if vers_path.absolute() == norm_path:
+                break
+        else:
+            raise util.CommandError(
+                f"Path {version_path} is not represented in current "
+                "version locations"
+            )
+
+        if self.version_locations:
+            self._ensure_directory(version_path)
+
+        path = self._rev_path(version_path, revid, message, create_date)
+        self._ensure_directory(path.parent)
+
+        if not splice:
+            for head_ in heads:
+                if head_ is not None and not head_.is_head:
+                    raise util.CommandError(
+                        "Revision %s is not a head revision; please specify "
+                        "--splice to create a new branch from this revision"
+                        % head_.revision
                     )
 
-            .. seealso::
+        resolved_depends_on: list[str] | None
+        if depends_on:
+            with self._catch_revision_errors():
+                resolved_depends_on = [
+                    (
+                        dep
+                        if dep in rev.branch_labels  # maintain branch labels
+                        else rev.revision
+                    )  # resolve partial revision identifiers
+                    for rev, dep in [
+                        (not_none(self.revision_map.get_revision(dep)), dep)
+                        for dep in util.to_list(depends_on)
+                    ]
+                ]
+        else:
+            resolved_depends_on = None
 
-                :meth:`.Operations.create_foreign_key`
+        self._generate_template(
+            Path(self.dir, "script.py.mako"),
+            path,
+            up_revision=str(revid),
+            down_revision=revision.tuple_rev_as_scalar(
+                tuple(h.revision if h is not None else None for h in heads)
+            ),
+            branch_labels=util.to_tuple(branch_labels),
+            depends_on=revision.tuple_rev_as_scalar(resolved_depends_on),
+            create_date=create_date,
+            comma=util.format_as_comma,
+            message=message if message is not None else ("empty message"),
+            **kw,
+        )
 
-            """  # noqa: E501
-            ...
+        post_write_hooks = self.hooks
+        if post_write_hooks:
+            write_hooks._run_hooks(path, post_write_hooks)
 
-        def create_index(
-            self,
-            index_name: str,
-            columns: Sequence[str | TextClause | ColumnElement[Any]],
-            **kw: Any,
-        ) -> None:
-            """Issue a "create index" instruction using the
-            current batch migration context.
+        try:
+            script = Script._from_path(self, path)
+        except revision.RevisionError as err:
+            raise util.CommandError(err.args[0]) from err
+        if script is None:
+            return None
+        if branch_labels and not script.branch_labels:
+            raise util.CommandError(
+                "Version %s specified branch_labels %s, however the "
+                "migration file %s does not have them; have you upgraded "
+                "your script.py.mako to include the "
+                "'branch_labels' section?"
+                % (script.revision, branch_labels, script.path)
+            )
+        self.revision_map.add_revision(script)
+        return script
 
-            .. seealso::
+    def _rev_path(
+        self,
+        path: str | os.PathLike[str],
+        rev_id: str,
+        message: str | None,
+        create_date: datetime.datetime,
+    ) -> Path:
+        epoch = int(create_date.timestamp())
+        slug = "_".join(_slug_re.findall(message or "")).lower()
+        if len(slug) > self.truncate_slug_length:
+            slug = slug[: self.truncate_slug_length].rsplit("_", 1)[0] + "_"
+        filename = "%s.py" % (
+            self.file_template
+            % {
+                "rev": rev_id,
+                "slug": slug,
+                "epoch": epoch,
+                "year": create_date.year,
+                "month": create_date.month,
+                "day": create_date.day,
+                "hour": create_date.hour,
+                "minute": create_date.minute,
+                "second": create_date.second,
+            }
+        )
+        return Path(path) / filename
 
-                :meth:`.Operations.create_index`
 
-            """  # noqa: E501
-            ...
+class Script(revision.Revision):
+    """Represent a single revision file in a ``versions/`` directory.
 
-        def create_primary_key(
-            self, constraint_name: str | None, columns: list[str]
-        ) -> None:
-            """Issue a "create primary key" instruction using the
-            current batch migration context.
+    The :class:`.Script` instance is returned by methods
+    such as :meth:`.ScriptDirectory.iterate_revisions`.
 
-            The batch form of this call omits the ``table_name`` and ``schema``
-            arguments from the call.
+    """
 
-            .. seealso::
+    def __init__(
+        self,
+        module: ModuleType,
+        rev_id: str,
+        path: str | os.PathLike[str],
+    ):
+        self.module = module
+        self.path = _preserving_path_as_str(path)
+        super().__init__(
+            rev_id,
+            module.down_revision,
+            branch_labels=util.to_tuple(
+                getattr(module, "branch_labels", None), default=()
+            ),
+            dependencies=util.to_tuple(
+                getattr(module, "depends_on", None), default=()
+            ),
+        )
 
-                :meth:`.Operations.create_primary_key`
+    module: ModuleType
+    """The Python module representing the actual script itself."""
 
-            """  # noqa: E501
-            ...
+    path: str
+    """Filesystem path of the script."""
 
-        def create_table_comment(
-            self, comment: str | None, *, existing_comment: str | None = None
-        ) -> None:
-            """Emit a COMMENT ON operation to set the comment for a table
-            using the current batch migration context.
+    @property
+    def _script_path(self) -> Path:
+        return Path(self.path)
 
-            :param comment: string value of the comment being registered against
-             the specified table.
-            :param existing_comment: String value of a comment
-             already registered on the specified table, used within autogenerate
-             so that the operation is reversible, but not required for direct
-             use.
+    _db_current_indicator: bool | None = None
+    """Utility variable which when set will cause string output to indicate
+    this is a "current" version in some database"""
 
-            """  # noqa: E501
-            ...
+    @property
+    def doc(self) -> str:
+        """Return the docstring given in the script."""
 
-        def create_unique_constraint(
-            self, constraint_name: str, columns: Sequence[str], **kw: Any
-        ) -> Any:
-            """Issue a "create unique constraint" instruction using the
-            current batch migration context.
+        return re.split("\n\n", self.longdoc)[0]
 
-            The batch form of this call omits the ``source`` and ``schema``
-            arguments from the call.
+    @property
+    def longdoc(self) -> str:
+        """Return the docstring given in the script."""
 
-            .. seealso::
+        doc = self.module.__doc__
+        if doc:
+            if hasattr(self.module, "_alembic_source_encoding"):
+                doc = doc.decode(  # type: ignore[attr-defined]
+                    self.module._alembic_source_encoding
+                )
+            return doc.strip()
+        else:
+            return ""
 
-                :meth:`.Operations.create_unique_constraint`
+    @property
+    def log_entry(self) -> str:
+        entry = "Rev: %s%s%s%s%s\n" % (
+            self.revision,
+            " (head)" if self.is_head else "",
+            " (branchpoint)" if self.is_branch_point else "",
+            " (mergepoint)" if self.is_merge_point else "",
+            " (current)" if self._db_current_indicator else "",
+        )
+        if self.is_merge_point:
+            entry += "Merges: %s\n" % (self._format_down_revision(),)
+        else:
+            entry += "Parent: %s\n" % (self._format_down_revision(),)
 
-            """  # noqa: E501
-            ...
+        if self.dependencies:
+            entry += "Also depends on: %s\n" % (
+                util.format_as_comma(self.dependencies)
+            )
 
-        def drop_column(self, column_name: str, **kw: Any) -> None:
-            """Issue a "drop column" instruction using the current
-            batch migration context.
+        if self.is_branch_point:
+            entry += "Branches into: %s\n" % (
+                util.format_as_comma(self.nextrev)
+            )
 
-            .. seealso::
+        if self.branch_labels:
+            entry += "Branch names: %s\n" % (
+                util.format_as_comma(self.branch_labels),
+            )
 
-                :meth:`.Operations.drop_column`
+        entry += "Path: %s\n" % (self.path,)
 
-            """  # noqa: E501
-            ...
+        entry += "\n%s\n" % (
+            "\n".join("    %s" % para for para in self.longdoc.splitlines())
+        )
+        return entry
 
-        def drop_constraint(
-            self, constraint_name: str, type_: str | None = None
-        ) -> None:
-            """Issue a "drop constraint" instruction using the
-            current batch migration context.
+    def __str__(self) -> str:
+        return "%s -> %s%s%s%s, %s" % (
+            self._format_down_revision(),
+            self.revision,
+            " (head)" if self.is_head else "",
+            " (branchpoint)" if self.is_branch_point else "",
+            " (mergepoint)" if self.is_merge_point else "",
+            self.doc,
+        )
 
-            The batch form of this call omits the ``table_name`` and ``schema``
-            arguments from the call.
+    def _head_only(
+        self,
+        include_branches: bool = False,
+        include_doc: bool = False,
+        include_parents: bool = False,
+        tree_indicators: bool = True,
+        head_indicators: bool = True,
+    ) -> str:
+        text = self.revision
+        if include_parents:
+            if self.dependencies:
+                text = "%s (%s) -> %s" % (
+                    self._format_down_revision(),
+                    util.format_as_comma(self.dependencies),
+                    text,
+                )
+            else:
+                text = "%s -> %s" % (self._format_down_revision(), text)
+        assert text is not None
+        if include_branches and self.branch_labels:
+            text += " (%s)" % util.format_as_comma(self.branch_labels)
+        if head_indicators or tree_indicators:
+            text += "%s%s%s" % (
+                " (head)" if self._is_real_head else "",
+                (
+                    " (effective head)"
+                    if self.is_head and not self._is_real_head
+                    else ""
+                ),
+                " (current)" if self._db_current_indicator else "",
+            )
+        if tree_indicators:
+            text += "%s%s" % (
+                " (branchpoint)" if self.is_branch_point else "",
+                " (mergepoint)" if self.is_merge_point else "",
+            )
+        if include_doc:
+            text += ", %s" % self.doc
+        return text
 
-            .. seealso::
+    def cmd_format(
+        self,
+        verbose: bool,
+        include_branches: bool = False,
+        include_doc: bool = False,
+        include_parents: bool = False,
+        tree_indicators: bool = True,
+    ) -> str:
+        if verbose:
+            return self.log_entry
+        else:
+            return self._head_only(
+                include_branches, include_doc, include_parents, tree_indicators
+            )
 
-                :meth:`.Operations.drop_constraint`
+    def _format_down_revision(self) -> str:
+        if not self.down_revision:
+            return "<base>"
+        else:
+            return util.format_as_comma(self._versioned_down_revisions)
 
-            """  # noqa: E501
-            ...
+    @classmethod
+    def _list_py_dir(
+        cls, scriptdir: ScriptDirectory, path: Path
+    ) -> list[Path]:
+        paths = []
+        for root, dirs, files in compat.path_walk(path, top_down=True):
+            if root.name.endswith("__pycache__"):
+                # a special case - we may include these files
+                # if a `sourceless` option is specified
+                continue
 
-        def drop_index(self, index_name: str, **kw: Any) -> None:
-            """Issue a "drop index" instruction using the
-            current batch migration context.
+            for filename in sorted(files):
+                paths.append(root / filename)
 
-            .. seealso::
+            if scriptdir.sourceless:
+                # look for __pycache__
+                py_cache_path = root / "__pycache__"
+                if py_cache_path.exists():
+                    # add all files from __pycache__ whose filename is not
+                    # already in the names we got from the version directory.
+                    # add as relative paths including __pycache__ token
+                    names = {
+                        Path(filename).name.split(".")[0] for filename in files
+                    }
+                    paths.extend(
+                        py_cache_path / pyc
+                        for pyc in py_cache_path.iterdir()
+                        if pyc.name.split(".")[0] not in names
+                    )
 
-                :meth:`.Operations.drop_index`
+            if not scriptdir.recursive_version_locations:
+                break
 
-            """  # noqa: E501
-            ...
+            # the real script order is defined by revision,
+            # but it may be undefined if there are many files with a same
+            # `down_revision`, for a better user experience (ex. debugging),
+            # we use a deterministic order
+            dirs.sort()
 
-        def drop_table_comment(
-            self, *, existing_comment: str | None = None
-        ) -> None:
-            """Issue a "drop table comment" operation to
-            remove an existing comment set on a table using the current
-            batch operations context.
+        return paths
 
-            :param existing_comment: An optional string value of a comment already
-             registered on the specified table.
+    @classmethod
+    def _from_path(
+        cls, scriptdir: ScriptDirectory, path: str | os.PathLike[str]
+    ) -> Script | None:
 
-            """  # noqa: E501
-            ...
+        path = Path(path)
+        dir_, filename = path.parent, path.name
 
-        def execute(
-            self,
-            sqltext: Executable | str,
-            *,
-            execution_options: dict[str, Any] | None = None,
-        ) -> None:
-            """Execute the given SQL using the current migration context.
+        if scriptdir.sourceless:
+            py_match = _sourceless_rev_file.match(filename)
+        else:
+            py_match = _only_source_rev_file.match(filename)
 
-            .. seealso::
+        if not py_match:
+            return None
 
-                :meth:`.Operations.execute`
+        py_filename = py_match.group(1)
 
-            """  # noqa: E501
-            ...
+        if scriptdir.sourceless:
+            is_c = py_match.group(2) == "c"
+            is_o = py_match.group(2) == "o"
+        else:
+            is_c = is_o = False
 
-        # END STUB FUNCTIONS: batch_op
+        if is_o or is_c:
+            py_exists = (dir_ / py_filename).exists()
+            pyc_exists = (dir_ / (py_filename + "c")).exists()
+
+            # prefer .py over .pyc because we'd like to get the
+            # source encoding; prefer .pyc over .pyo because we'd like to
+            # have the docstrings which a -OO file would not have
+            if py_exists or is_o and pyc_exists:
+                return None
+
+        module = util.load_python_file(dir_, filename)
+
+        if not hasattr(module, "revision"):
+            # attempt to get the revision id from the script name,
+            # this for legacy only
+            m = _legacy_rev.match(filename)
+            if not m:
+                raise util.CommandError(
+                    "Could not determine revision id from "
+                    f"filename {filename}. "
+                    "Be sure the 'revision' variable is "
+                    "declared inside the script (please see 'Upgrading "
+                    "from Alembic 0.1 to 0.2' in the documentation)."
+                )
+            else:
+                revision = m.group(1)
+        else:
+            revision = module.revision
+        return Script(module, revision, dir_ / filename)
