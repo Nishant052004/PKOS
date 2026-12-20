@@ -1,0 +1,7 @@
+{
+  "tests/unit/test_document_storage.py::TestTraversalDefense::test_invalid_keys_raise[./dot.txt]": true,
+  "tests/unit/test_graphrag_traversal.py::TestTraverse::test_prefers_typed_two_hop_over_direct_co_mention_when_stronger": true,
+  "tests/unit/test_memory_text.py::TestTokenize::test_plural_and_past_forms_match": true,
+  "tests/unit/test_memory_text.py::TestSimilarity::test_restatement_scores_high_but_not_one": true,
+  "tests/integration/test_debug_retrieval.py::test_debug_offtopic": true
+}
