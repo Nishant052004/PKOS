@@ -1,48 +1,20 @@
-Neo4j 5.26.0
-=======================================
+Neo4j Labs Plugins
+================
 
-Welcome to Neo4j release 5.26.0, a high-performance graph database.
-This is the community distribution of Neo4j, including everything you need to
-start building applications that can model, persist and explore graph-like data.
+The jar files in this directory are plugins supported by Neo4j Labs.
 
-In the box
-----------
+Neo4j Labs is a collection of the latest innovations in graph technology. These projects are designed and developed by the Neo4j team as a way to test functionality and extensions of our product offerings. A project typically either graduates to being maintained as a formal Neo4j project or is deprecated with source made available publicly.
 
-Neo4j runs as a server application, exposing a Web-based management interface.
+Labs projects are supported via the online community. They are actively developed and maintained, but we don't provide any SLAs or guarantees around backwards compatibility and deprecation.
 
-Here in the installation directory, you'll find:
+The Labs projects license description is in this same directory.
+For more information, see https://neo4j.com/labs
 
-* bin - scripts and other executables
-* conf - server configuration
-* data - databases
-* lib - libraries
-* plugins - user extensions
-* logs - log files
-* import - location of files for LOAD CSV
+Enabling Plugins
+----------------------
 
-Make it go
-----------
+To enable these plugins, move the jar files to the plugins directory.
+The DBMS needs to be restarted for the jar to be activated.
 
-For full instructions, see https://neo4j.com/docs/operations-manual/current/installation/
-
-To get started with Neo4j, let's start the server and take a
-look at the web interface ...
-
-1. Open a console and navigate to the installation directory.
-2. Start the server:
-   * Windows, use: bin\neo4j-admin server console
-   * Linux/Mac, use: ./bin/neo4j-admin server console
-3. In a browser, open http://localhost:7474/
-4. Shutdown the server by typing Ctrl-C in the console.
-
-Learn more
-----------
-
-* Neo4j Home: https://neo4j.com/
-* Getting Started: https://neo4j.com/docs/developer-manual/current/introduction/
-* Neo4j Documentation: https://neo4j.com/docs/
-
-License(s)
-----------
-Various licenses apply. Please refer to the LICENSE and NOTICE files for more
-detailed information.
+By default, only procedures and functions that don't use low-level APIs are enabled.
+For more details on loading and enablement of procedures and functions from plugins, see https://neo4j.com/docs/operations-manual/current/security/securing-extensions/.
