@@ -1,20 +1,49 @@
-Neo4j Labs Plugins
+Neo4j Extensions
 ================
 
-The jar files in this directory are plugins supported by Neo4j Labs.
+Neo4j can be extended by writing custom code which can be invoked directly from Cypher,
+as described in the developer manual at https://neo4j.com/docs/developer-manual/current/extending-neo4j/
 
-Neo4j Labs is a collection of the latest innovations in graph technology. These projects are designed and developed by the Neo4j team as a way to test functionality and extensions of our product offerings. A project typically either graduates to being maintained as a formal Neo4j project or is deprecated with source made available publicly.
+These extensions are user defined procedures, user defined functions or security plugins. They are written in Java
+and compiled into jar files. They can be deployed to the database by dropping a JAR file into the $NEO4J_HOME/plugins
+directory on each standalone or clustered server. The database must be re-started on each server to pick up new procedures.
 
-Labs projects are supported via the online community. They are actively developed and maintained, but we don't provide any SLAs or guarantees around backwards compatibility and deprecation.
-
-The Labs projects license description is in this same directory.
-For more information, see https://neo4j.com/labs
-
-Enabling Plugins
+Configuring Procedures
 ----------------------
 
-To enable these plugins, move the jar files to the plugins directory.
-The DBMS needs to be restarted for the jar to be activated.
+There are two configuration settings in $NEO4J_HOME/conf/neoj4.conf that are relevant when deploying procedures
+or user defined functions:
 
-By default, only procedures and functions that don't use low-level APIs are enabled.
-For more details on loading and enablement of procedures and functions from plugins, see https://neo4j.com/docs/operations-manual/current/security/securing-extensions/.
+* dbms.security.procedures.unrestricted
+* dbms.security.procedures.allowlist
+
+These are described in more detail in the documentation at
+https://neo4j.com/docs/operations-manual/current/security/securing-extensions/
+
+Sandboxing
+----------
+
+Neo4j provides sandboxing to ensure that procedures do not inadvertently use insecure APIs. For example, when writing
+custom code it is possible to access Neo4j APIs that are not publicly supported, and these internal APIs are subject
+to change, without notice. Additionally, their use comes with the risk of performing insecure actions. The sandboxing
+functionality limits the use of extensions to publicly supported APIs, which exclusively contain safe operations,
+or contain security checks.
+
+For example:
+
+    # Example sandboxing
+    dbms.security.procedures.unrestricted=my.extensions.example,my.procedures.*
+
+White listing
+-------------
+
+White listing can be used to allow loading only a few extensions from a larger library.
+The configuration setting dbms.security.procedures.allowlist is used to name certain procedures that should be
+available from a library. It defines a comma-separated list of procedures that are to be loaded.
+The list may contain both fully-qualified procedure names, and partial names with the wildcard *.
+
+For example, to only load a subset of the APOC library of procedures:
+
+    # Example allow listing
+    dbms.security.procedures.allowlist=apoc.coll.*,apoc.load.*
+
